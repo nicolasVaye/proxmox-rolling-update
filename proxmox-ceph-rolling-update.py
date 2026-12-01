@@ -12,7 +12,12 @@ Trois actions MUTUELLEMENT EXCLUSIVES :
   1. mineur (défaut)  : mise à jour des paquets Ceph (patch, ex. 19.2.6 →
      19.2.7), nœud par nœud, puis redémarrage ORDONNÉ des daemons du
      nœud (mon → mgr → osd → mds), SANS reboot du nœud, avec gates de
-     santé Ceph entre chaque nœud et chaque type de daemon.
+     santé Ceph entre chaque nœud et chaque type de daemon. Si aucun
+     paquet n'est en attente, le run détecte la DÉRIVE BINAIRE
+     (paquets installés sans restart : montée linux sans reboot) en
+     comparant la version X.Y.Z du paquet à celle de chaque PROCESSUS
+     (OSDs via « ceph osd metadata », mon/mgr/mds via tell) et
+     redémarre les SEULS daemons dérivés, sans apt.
 
   2. --major RELEASE : changement de version majeure (ex. squid →
      tentacle), procédure officielle Proxmox (wiki Ceph_*_to_*) :
@@ -116,6 +121,39 @@ traiter TOUS les nœuds avant les redémarrages, et --rotate-keys est
 une procédure cluster-wide).
 
 HISTORIQUE :
+- v6 (2026-12-01) : NEEDRESTART EN MODE LISTE + PORTES SANTÉ
+  WATCHDOG. Post-mortem du fencing de p-proxc03 (01/12, cluster
+  CAR) : un needrestart (mode automatique) lancé depuis une session
+  a relancé TOUS les services dépassés par l'upgrade glibc du
+  27/11 jamais encaissée par un reboot ; watchdog-mux n'a pas pu
+  reprendre un watchdog armé, le softdog (60 s) a RESET le nœud.
+  Correctifs : (1) apt passe en NEEDRESTART_MODE=l (needrestart ne
+  peut plus que LISTER les services dépassés, même si
+  NEEDRESTART_SUSPEND venait à ne plus être honoré) ; (2) porte
+  santé _gate_watchdog (lecture pure « systemctl is-active
+  watchdog-mux pve-ha-lrm ») avant les redémarrages de daemons
+  d'un nœud, mineur comme majeur : un nœud au watchdog mort peut
+  être fencing à tout instant, on l'interrompt AVANT d'y toucher.
+- v5 (2026-11-27) : DÉRIVE BINAIRE en mode mineur. Vécu 27/11
+  (cluster PRA) : la montée linux des nœuds SANS reboot a installé
+  ceph 20.2.5-pve1 partout (« aucun paquet en attente ») pendant que
+  TOUS les processus tournaient encore en 20.2.4 — le mode mineur
+  s'arrêtait sur « rien à faire » et le cluster restait indéfiniment
+  à cheval sur deux versions (le GUI affichait 20.2.5 via les
+  métadonnées, « ceph versions » montrait 20.2.4 : un process ne
+  change pas de binaire tout seul). Désormais, quand aucun paquet
+  n'est en attente, le mode mineur compare la version X.Y.Z du PAQUET
+  installé (dpkg) avec celle du PROCESSUS de chaque daemon (OSDs via
+  « ceph osd metadata », mon/mgr/mds via tell + metadata — la release
+  « tentacle » étant identique des deux côtés, seule la comparaison
+  complète X.Y.Z révèle la dérive mineure) : les daemons dérivés sont
+  redémarrés dans l'ordre habituel (mon → mgr → osd → mds, gates de
+  santé), SANS apt ; version de processus illisible → daemon signalé
+  en WARNING mais PAS redémarré (jamais à l'aveugle) ; OSDs toutes
+  dérivées → ceph-osd.target comme après un apt, dérive partielle →
+  restart unitaire des seules OSDs dérivées (pas de churn des OSDs à
+  jour). Compte tenu des flags de maintenance posés le temps des
+  restarts, le geste est le même qu'après une mise à jour mineure.
 - v4 (2026-11-19) : Phase F lisible FS PAR FS. Le plan affiche la
   carte « FS=MDS active » (ex. [cephfs=mds.a01, …]), chaque ligne de
   restart d'active et chaque gate NOMMENT le FS (« MDS active X
@@ -166,9 +204,9 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 
-# Version du script (v4 : Phase F lisible FS par FS — cf.
-# HISTORIQUE ci-dessus).
-SCRIPT_VERSION = "4"
+# Version du script (v6 : needrestart en mode LISTE + portes santé
+# watchdog-mux/pve-ha-lrm avant les redémarrages — cf. HISTORIQUE).
+SCRIPT_VERSION = "6"
 
 # ---------------------------------------------------------------------------
 # CONFIGURATION — à adapter à votre plateforme
@@ -802,15 +840,30 @@ class ProxmoxClient:
         self._ssh(node, "apt-get update -q")
 
     def apt_upgrade(self, node: str):
-        """apt full-upgrade en streaming (identique au script PVE)."""
+        """apt full-upgrade en streaming (identique au script PVE).
+        v6 : NEEDRESTART_MODE=l (LISTE SEULEMENT, cf. vécu p-proxc03
+        01/12 : un needrestart en mode automatique relance TOUS les
+        services dépassés, watchdog-mux compris, et peut fencing un
+        nœud HA ; SUSPEND=1 reste en ceinture de sécurité)."""
         self.log.info(f"{node}: apt full-upgrade (streaming)…")
         self._ssh(node, "DEBIAN_FRONTEND=noninteractive "
-                       "NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 "
+                       "NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 "
                        "apt-get full-upgrade -y -q "
                        "-o DPkg::Lock::Timeout=600 "
                        "-o Dpkg::Options::=--force-confdef "
                        "-o Dpkg::Options::=--force-confold",
                   stream=True)
+
+    def watchdog_ha_active(self, node: str) -> bool:
+        """v6 : watchdog-mux ET pve-ha-lrm ACTIFS sur le nœud ? Les
+        DEUX seules unités dont l'échec tue le nœud : si watchdog-mux
+        meurt sans reprendre un watchdog armé, plus rien n'alimente le
+        softdog, qui RESET le nœud à son expiration (60 s), sans
+        décision du CRM (vécu p-proxc03 01/12). Lecture pure."""
+        out = self._ssh(node, "systemctl is-active watchdog-mux "
+                              "pve-ha-lrm 2>/dev/null || true")
+        states = [l.strip() for l in out.splitlines() if l.strip()]
+        return states == ["active", "active"]
 
     def apt_sim_all(self, node: str) -> Optional[Tuple[List[Tuple[str, str]],
                                                        List[str]]]:
@@ -1412,6 +1465,86 @@ class ProxmoxClient:
         return (0, "")
 
     @staticmethod
+    def _parse_full_version(ver: str) -> Tuple[int, ...]:
+        """(X, Y, Z) d'une chaîne « ceph version 20.2.5 (hash) tentacle
+        (stable) » ou « 20.2.5-pve1 » ; () si aucune version X.Y.Z
+        lisible. La DÉRIVE MINEURE (20.2.4 → 20.2.5) est invisible au
+        niveau de la release (« tentacle » des deux côtés) : c'est la
+        comparaison X.Y.Z paquet vs processus qui la révèle."""
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", ver)
+        return (int(m.group(1)), int(m.group(2)),
+                int(m.group(3))) if m else ()
+
+    def pkg_ceph_version_tuple(self, node: str) -> Tuple[int, ...]:
+        """Version X.Y.Z du paquet Ceph installé sur un nœud (dpkg).
+        () si indéchiffrable — l'appelant saute alors la vérification
+        de dérive du nœud (jamais de restart à l'aveugle)."""
+        return self._parse_full_version(self.pkg_ceph_version(node))
+
+    def osd_full_versions(self) -> Dict[int, Tuple[int, ...]]:
+        """Versions COURANTES complètes X.Y.Z des PROCESSUS OSD
+        (« ceph osd metadata », champ ceph_version) : {osd_id:
+        (X, Y, Z)}. Une OSD absente = version illisible, PAS « à
+        jour » (l'appelant la signale, il ne la redémarre pas à
+        l'aveugle). Lecture pure, une seule commande pour tout le
+        cluster."""
+        try:
+            arr = self.ceph_json("ceph osd metadata")
+        except Exception:
+            return {}
+        out: Dict[int, Tuple[int, ...]] = {}
+        if not isinstance(arr, list):
+            return out
+        for m in arr:
+            try:
+                t = self._parse_full_version(
+                    str(m.get("ceph_version") or ""))
+                if t:
+                    out[int(str(m.get("id")))] = t
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def tell_full_version(self, dtype: str, did: str) -> Tuple[int, ...]:
+        """Version COURANTE complète X.Y.Z du PROCESSUS d'un daemon
+        mon/mgr/mds — la contrepartie de tell_running_version, qui ne
+        garde que (majeure, release) et ne voit donc PAS la dérive
+        mineure (vécu 27/11/2026 PRA : paquets 20.2.5-pve1 installés
+        par une montée linux SANS reboot, tous les processus encore
+        en 20.2.4, release « tentacle » identique des deux côtés).
+        Mêmes deux sources que tell_running_version (tell routé par
+        les mons, puis « ceph <type> metadata » qui répond aussi pour
+        les standbys) ; () si les deux restent illisibles —
+        l'appelant ne redémarre alors PAS (échec sûr)."""
+        try:
+            _, out = self.ssh_any(f"ceph tell {dtype}.{did} version")
+            data = self._json_lenient(out)
+            if isinstance(data, dict):
+                t = self._parse_full_version(
+                    str(data.get("version") or ""))
+                if t:
+                    return t
+        except Exception:
+            pass
+        try:
+            ents = self.ceph_json(f"ceph {dtype} metadata")
+        except Exception:
+            return ()
+        if not isinstance(ents, list):
+            return ()
+        for ent in ents:
+            if not isinstance(ent, dict):
+                continue
+            if did not in (str(ent.get("id") or ""),
+                           str(ent.get("name") or "")):
+                continue
+            for fld in ("ceph_version", "ceph_version_short"):
+                t = self._parse_full_version(str(ent.get(fld) or ""))
+                if t:
+                    return t
+        return ()
+
+    @staticmethod
     def _parse_daemon_version(ver: str) -> Tuple[int, str]:
         """(majeure, release) d'une chaîne « ceph version 20.2.5
         (hash) tentacle (stable) » ; (0, "") si illisible."""
@@ -1954,6 +2087,29 @@ class CephUpdater:
 
     def _est(self, sec: float) -> None:
         self.est_s += sec
+
+    def _gate_watchdog(self, node: str) -> None:
+        """v6 : PORTE SANTÉ WATCHDOG avant de redémarrer les daemons
+        d'un nœud : si watchdog-mux ou pve-ha-lrm est mort, le nœud
+        peut être fencing par son propre softdog à tout instant
+        (60 s) — c'est l'UNIQUE unité dont l'échec tue le nœud
+        (vécu p-proxc03 01/12 : vague needrestart sur un upgrade
+        glibc jamais encaissée par reboot). Lecture pure : dry-run
+        épargné."""
+        if self.dry:
+            self.log.info(f"{node} : [SIMULATION] porte santé "
+                          f"watchdog-mux/pve-ha-lrm (hypothèse "
+                          f"simulation, actifs)")
+            return
+        if self.client.watchdog_ha_active(node):
+            self.log.info(f"{node} : porte santé — watchdog-mux et "
+                          f"pve-ha-lrm actifs ✔")
+        else:
+            raise RuntimeError(
+                f"{node} : watchdog-mux ou pve-ha-lrm INACTIF — le "
+                f"nœud risque un fencing softdog à tout instant : "
+                f"contrôlez ces unités AVANT de relancer le run sur "
+                f"ce nœud (vécu p-proxc03 01/12).")
 
     def _stale_osd_dirs_of(self, node: str, fs_osds: List[str]) -> Optional[List[int]]:
         """Ids des répertoires OSD VESTIGES du nœud : présents dans son
@@ -2515,7 +2671,88 @@ class CephUpdater:
             pending_by_node[node] = self.client.ceph_pkg_pending(node)
         return pending_by_node
 
-    def minor_run(self, scan: Optional[Dict[str, List]] = None) -> None:
+    def drift_scan(self) -> Dict[str, Dict[str, List]]:
+        """DÉRIVE BINAIRE : paquets Ceph installés SANS redémarrage des
+        daemons. Vécu 27/11/2026 (cluster PRA) : la montée linux des
+        nœuds SANS reboot a installé ceph 20.2.5-pve1 partout
+        (« apt n'a aucun paquet en attente ») pendant que TOUS les
+        processus tournaient encore en 20.2.4 — le mode mineur
+        s'arrêtait sur « rien à faire » et le cluster restait
+        indéfiniment à cheval sur deux versions (GUI : OSDs affichées
+        20.2.5 via les métadonnées du paquet, « ceph versions » :
+        20.2.4 en mémoire).
+
+        Pour chaque nœud : version X.Y.Z du PAQUET (dpkg) vs version
+        X.Y.Z du PROCESSUS de chaque daemon (OSD : « ceph osd
+        metadata » ; mon/mgr/mds : tell + metadata). Un daemon dont
+        la version de processus est ILLISIBLE n'est PAS considéré
+        dérivé (jamais de restart à l'aveugle) et est signalé en
+        WARNING. Lecture pure : dry-run OK.
+
+        Retourne {nœud: {'mon': [ids], 'mgr': [ids], 'osd': [ids],
+        'mds': [ids]}} — SEULS les daemons dérivés, par nœud ; {}
+        si tout le cluster tourne sur ses paquets."""
+        drift: Dict[str, Dict[str, List]] = {}
+        osd_full = self.client.osd_full_versions()
+        for node in self.nodes:
+            pkg = self.client.pkg_ceph_version(node)
+            pkg_t = self.client.pkg_ceph_version_tuple(node)
+            if not pkg_t:
+                self.log.warning(
+                    f"{node} : version du paquet ceph installé "
+                    f"indéchiffrable ({pkg!r}) — dérive binaire NON "
+                    f"vérifiable sur ce nœud (aucun restart à "
+                    f"l'aveugle).")
+                continue
+            d = self.client.node_daemons(node)
+            drifted: Dict[str, List] = {}
+            for dtype in ("mon", "mgr", "mds"):
+                for did in d[dtype]:
+                    cur = self.client.tell_full_version(dtype, did)
+                    if not cur:
+                        self.log.warning(
+                            f"{node} : version courante de "
+                            f"{dtype}.{did} illisible — daemon non "
+                            f"considéré dérivé (aucun restart à "
+                            f"l'aveugle).")
+                        continue
+                    if cur != pkg_t:
+                        drifted.setdefault(dtype, []).append(did)
+                        self.log.info(
+                            f"{node} : {dtype}.{did} tourne en "
+                            f"{'.'.join(map(str, cur))} alors que le "
+                            f"paquet installé est {pkg} — DÉRIVE "
+                            f"binaire, redémarrage requis.")
+            ids = self._osd_tree.get(node) or []
+            for oid in ids:
+                cur = osd_full.get(oid)
+                if not cur:
+                    self.log.warning(
+                        f"{node} : version courante de osd.{oid} "
+                        f"illisible — OSD non considérée dérivée "
+                        f"(aucun restart à l'aveugle).")
+                    continue
+                if cur != pkg_t:
+                    drifted.setdefault("osd", []).append(str(oid))
+            if drifted.get("osd"):
+                vers = sorted({'.'.join(map(str, osd_full[int(o)]))
+                               for o in drifted["osd"]})
+                self.log.info(
+                    f"{node} : {len(drifted['osd'])} OSD(s) tournent "
+                    f"encore en {', '.join(vers)} alors que le paquet "
+                    f"installé est {pkg} — DÉRIVE binaire, "
+                    f"redémarrage requis.")
+            if drifted:
+                # structure stable : les 4 types toujours présents
+                # (même forme que node_daemons, consommateur simple)
+                for t in ("mon", "mgr", "osd", "mds"):
+                    drifted.setdefault(t, [])
+                drift[node] = drifted
+        return drift
+
+    def minor_run(self, scan: Optional[Dict[str, List]] = None,
+                  drift: Optional[Dict[str, Dict[str, List]]] = None
+                  ) -> None:
         if scan is None:
             scan = self.minor_scan()
         total = len(self.nodes)
@@ -2523,33 +2760,48 @@ class CephUpdater:
             banner(self.log, f"ÉTAPE {i}/{total} — Mise à jour Ceph de {node} "
                              f"(mineur, sans reboot)")
             pending = scan.get(node) or []
-            if not pending:
+            drifted = (drift or {}).get(node) or {}
+            if not pending and not drifted:
                 # Rien à faire sur ce nœud : aucune mise à jour, aucun
                 # redémarrage de daemon — on se contente de l'indiquer.
-                self.log.info(f"{node} : aucun paquet Ceph en attente — "
-                              f"rien à faire sur ce nœud (daemons non "
-                              f"redémarrés).")
+                self.log.info(f"{node} : aucun paquet Ceph en attente "
+                              f"ni dérive binaire — rien à faire sur ce "
+                              f"nœud (daemons non redémarrés).")
                 continue
-            self.log.info(f"{node} : {len(pending)} paquet(s) Ceph à "
-                          f"mettre à jour :")
-            for name, ver in pending[:25]:
-                self.log.info(f"    {name} → {ver}")
-            self._est((EST_APT_MIN + EST_UPGRADE_MIN) * 60)
-            cmd = ("DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "
-                   "NEEDRESTART_SUSPEND=1 apt-get full-upgrade -y -q "
-                   "-o DPkg::Lock::Timeout=600 "
-                   "-o Dpkg::Options::=--force-confdef "
-                   "-o Dpkg::Options::=--force-confold")
-            if self.dry:
-                self._sim(f"{node} : {cmd}")
+            if pending:
+                self.log.info(f"{node} : {len(pending)} paquet(s) Ceph à "
+                              f"mettre à jour :")
+                for name, ver in pending[:25]:
+                    self.log.info(f"    {name} → {ver}")
+                self._est((EST_APT_MIN + EST_UPGRADE_MIN) * 60)
+                cmd = ("DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l "
+                       "NEEDRESTART_SUSPEND=1 apt-get full-upgrade -y -q "
+                       "-o DPkg::Lock::Timeout=600 "
+                       "-o Dpkg::Options::=--force-confdef "
+                       "-o Dpkg::Options::=--force-confold")
+                if self.dry:
+                    self._sim(f"{node} : {cmd}")
+                else:
+                    self.log.info(f"{node} : apt full-upgrade (paquets "
+                                  f"Ceph) — streaming…")
+                    self.client.apt_upgrade(node)
+                self.counts["pkg_nodes"] += 1
             else:
-                self.log.info(f"{node} : apt full-upgrade (paquets "
-                              f"Ceph) — streaming…")
-                self.client.apt_upgrade(node)
-            self.counts["pkg_nodes"] += 1
+                # v5 : AUCUN paquet en attente, SEULEMENT une dérive
+                # binaire (paquets installés sans restart) — pas d'apt,
+                # on passe directement aux redémarrages.
+                self.log.info(
+                    f"{node} : aucun paquet Ceph en attente — SEULS les "
+                    f"daemons dont le processus dérive du paquet "
+                    f"installé sont redémarrés.")
+            # v6 : porte santé watchdog AVANT les redémarrages du nœud.
+            self._gate_watchdog(node)
             # 2) Redémarrage ORDONNÉ des daemons du nœud (mon → mgr →
             #    osd → mds), gates de santé entre chaque type.
-            d = self.client.node_daemons(node)
+            if pending or not drifted:
+                d = self.client.node_daemons(node)
+            else:
+                d = drifted
             for mid in d["mon"]:
                 self._mut(f"systemctl restart ceph-mon@{mid}", node=node,
                           desc=f"redémarrage du mon {mid}")
@@ -2566,15 +2818,32 @@ class CephUpdater:
                 # Nombre d'OSD RÉELLES du nœud (CRUSH tree) — le scan fs
                 # compterait aussi les répertoires vestiges.
                 if node in self._osd_tree:
-                    n_osd = len(self._osd_tree[node])
+                    n_tree = len(self._osd_tree[node])
                 else:
-                    n_osd = len(d["osd"])
-                self._mut("systemctl restart ceph-osd.target", node=node,
-                          desc=f"redémarrage des {n_osd} OSD(s) du "
-                               f"nœud (tous ensemble, nœud isolé)")
-                self.counts["restarts"] += 1
-                self._est(EST_RESTART_OSD_S)
-                self._gate(f"restart des OSDs de {node}", node=node)
+                    n_tree = len(d["osd"])
+                if (not pending and drifted
+                        and len(d["osd"]) < n_tree):
+                    # v5 dérive PARTIELLE : seules les OSDs dérivées,
+                    # une par une — redémarrer ceph-osd.target ferait
+                    # redémarrer aussi des OSDs déjà à jour (churn).
+                    for oid in d["osd"]:
+                        self._mut(f"systemctl restart ceph-osd@{oid}",
+                                  node=node,
+                                  desc=f"redémarrage de l'OSD dérivée "
+                                       f"osd.{oid} (les autres du nœud "
+                                       f"tournent déjà le paquet)")
+                        self.counts["restarts"] += 1
+                        self._est(EST_RESTART_OSD_S)
+                        self._gate(f"restart osd.{oid} ({node})",
+                                   node=node)
+                else:
+                    self._mut("systemctl restart ceph-osd.target",
+                              node=node,
+                              desc=f"redémarrage des {n_tree} OSD(s) du "
+                                   f"nœud (tous ensemble, nœud isolé)")
+                    self.counts["restarts"] += 1
+                    self._est(EST_RESTART_OSD_S)
+                    self._gate(f"restart des OSDs de {node}", node=node)
             for mid in d["mds"]:
                 self._mut(f"systemctl restart ceph-mds@{mid}", node=node,
                           desc=f"redémarrage du mds {mid}")
@@ -2764,6 +3033,9 @@ class CephUpdater:
                          "(quorum maintenu à chaque étape)")
         restarted_mon = False
         for node in self.nodes:
+            # v6 : porte santé watchdog AVANT de toucher aux mons du
+            # nœud (le nœud doit être sain côté HA).
+            self._gate_watchdog(node)
             for mid in self.client.node_daemons(node)["mon"]:
                 # Version COURANTE du processus (« ceph tell mon.X
                 # version », lecture pure — cf. tell_running_version) :
@@ -2911,6 +3183,8 @@ class CephUpdater:
                        if str(o).lstrip("-").isdigit()]
             if not ids:
                 continue
+            # v6 : porte santé watchdog AVANT les OSDs du nœud.
+            self._gate_watchdog(node)
             if not self.force_sharding:
                 self._osd_upgrade_node_target(node, ids, num,
                                                osd_versions)
@@ -4429,20 +4703,44 @@ class CephUpdater:
                 # si aucun nœud n'a rien à faire, on ne pose même pas
                 # les flags et on ne redémarre aucun daemon.
                 scan = self.minor_scan()
+                drift = {}
                 if not any(scan.values()):
+                    # v5 : « aucun paquet en attente » ne dit RIEN de
+                    # la version des PROCESSUS : des paquets peuvent
+                    # avoir été installés sans redémarrage (montée
+                    # linux sans reboot, vécu 27/11 PRA : 20.2.5-pve1
+                    # installé, tous les daemons encore en 20.2.4).
+                    # La dérive binaire relance le run sur les SEULS
+                    # daemons dérivés — sinon rien à faire.
+                    drift = self.drift_scan()
+                    if not drift:
+                        self.log.info(
+                            f"Aucun paquet Ceph en attente sur aucun des "
+                            f"{len(scan)} nœud(s) ET aucun daemon ne "
+                            f"dérive de son paquet — le cluster est "
+                            f"réellement à jour : rien à faire (aucun "
+                            f"redémarrage de daemon, aucun flag de "
+                            f"maintenance posé).")
+                        return
+                    nd = sum(sum(len(v) for v in d.values())
+                             for d in drift.values())
                     self.log.info(
                         f"Aucun paquet Ceph en attente sur aucun des "
-                        f"{len(scan)} nœud(s) — le cluster est déjà à "
-                        f"jour : rien à faire (aucun redémarrage de "
-                        f"daemon, aucun flag de maintenance posé).")
-                    return
+                        f"{len(scan)} nœud(s), MAIS DÉRIVE binaire "
+                        f"détectée sur {len(drift)} nœud(s) "
+                        f"({nd} daemon(s)) : des paquets ont été "
+                        f"installés sans redémarrage des daemons — le "
+                        f"run redémarre les processus dérivés (aucun "
+                        f"apt, flags de maintenance posés le temps "
+                        f"des restarts).")
+                    scan = {n: [] for n in self.nodes}
             self._flags_on()
             try:
                 if self.action == "minor":
                     banner(self.log, "ACTION — Mise à jour MINEURE des "
                                      "paquets Ceph (sans reboot)",
                            ColorFormatter.GREEN)
-                    self.minor_run(scan)
+                    self.minor_run(scan, drift)
                 elif self.action == "major":
                     banner(self.log, f"ACTION — Mise à jour MAJEURE vers "
                                      f"Ceph {self.major_release}",

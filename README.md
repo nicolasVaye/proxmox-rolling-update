@@ -4,7 +4,7 @@ Mise à jour glissante (*rolling update*) d'un cluster **Proxmox VE** —
 `apt full-upgrade` + reboot, **un nœud à la fois**, sans fencing inattendu,
 avec gestion du HA, de Ceph (si présent) et rééquilibrage final du cluster.
 
-Trois scripts Python 3 (dépendances : `proxmoxer`, `paramiko`) :
+Deux scripts Python 3 (dépendances : `proxmoxer`, `paramiko`) :
 
 - `proxmox_rolling_update.py` — mise à jour des nœuds PVE (ce README) ;
 - `proxmox_ceph_rolling_update.py` — mise à jour glissante de Ceph :
@@ -115,7 +115,27 @@ Trois scripts Python 3 (dépendances : `proxmoxer`, `paramiko`) :
   l'upgrade des paquets. Les DEUX sources illisibles →
   avertissement EXPLICITE puis restart quand même (échec sûr) —
   jamais de « à redémarrer » sans avoir vérifié la version. En
-  mode mineur (patch) les restarts restent inconditionnels. En
+  mode mineur (patch) les restarts restent inconditionnels QUAND des
+  paquets ont été installés (après un apt, tous les daemons du nœud
+  sont redémarrés comme avant). **Dérive binaire (v5)** : « aucun
+  paquet en attente » ne dit rien de la version des PROCESSUS —
+  vécu 27/11/2026 (cluster PRA) : la montée linux des nœuds SANS
+  reboot a installé ceph `20.2.5-pve1` partout pendant que TOUS les
+  daemons tournaient encore en `20.2.4` (release « tentacle »
+  identique des deux côtés : invisible à la release près, le GUI
+  affichait 20.2.5 via les métadonnées du paquet, « ceph versions »
+  montrait 20.2.4 en mémoire) ; le mode mineur s'arrêtait sur « rien
+  à faire » et le cluster restait indéfiniment à cheval sur deux
+  versions. Désormais, quand aucun paquet n'est en attente, le mode
+  mineur compare la version X.Y.Z du PAQUET (dpkg) à celle du
+  PROCESSUS de chaque daemon (OSDs via `ceph osd metadata`,
+  mon/mgr/mds via `ceph tell` + `ceph <type> metadata`) : les SEULS
+  daemons dérivés sont redémarrés dans l'ordre habituel (mon → mgr →
+  osd → mds, gates de santé), SANS apt ; version de processus
+  illisible → daemon signalé en WARNING mais PAS redémarré (jamais à
+  l'aveugle) ; OSDs toutes dérivées → `ceph-osd.target` comme après
+  un apt, dérive partielle → restarts unitaires des seules dérivées
+  (pas de churn des OSDs à jour). En
   DRY-RUN, `apt-get update -q` est exécuté RÉELLEMENT sur chaque
   nœud (sans risque : il ne rafraîchit que le cache des paquets
   disponibles), suivi de `apt-get -s full-upgrade` (simulation
@@ -240,6 +260,7 @@ Trois scripts Python 3 (dépendances : `proxmoxer`, `paramiko`) :
   Connexion SSH persistante par nœud
   (`PVE_SSH_RETRIES`), stderr capturé dans le fichier de log, bilan
   signalant explicitement les runs interrompus — voir son docstring.
+
 ---
 
 ## Sommaire
@@ -345,6 +366,7 @@ python3 proxmox_rolling_update.py --execute --skip-minor-updates
 python3 proxmox_rolling_update.py --execute \
     --env-file ./proxmox.env.mycluster \
     --log-file ./run-$(date +%F).log -v
+```
 
 Le fichier env est **obligatoire** (`--env-file`, défaut
 `/etc/proxmox-updater/proxmox.env`) : sans lui le script s'arrête.
@@ -551,6 +573,178 @@ fin de fichier), et la comparaison avant/après écriture est normalisée
   nœud interdit, que le CRM re-migrerait au dégel) ; cap
   `PVE_REBALANCE_LIVE_MAX` (défaut 8) ; `PVE_REBALANCE_BATCH=1`
   conserve l'ancien mode groupé ; dry-run inchangé.
+- **Ré-injection RÉELLE du modèle d'affinité dans les re-mesures (v28)** :
+  vécu 23/11/2026 (run 17:44-17:46) : la v27 croyait ré-injecter le
+  modèle d'affinité dans chaque état re-mesuré, mais **après**
+  `self.state = fresh` : la source était la cible, un **no-op**. Les
+  re-plans pas à pas tournaient donc **sans aucune contrainte
+  d'affinité** (règles node-affinity en sommeil, invisibles au fetch),
+  peuplaient les nœuds hors règle (a01, a02, b01, c01, c02…) sur le
+  cluster PRA, et le CRM exécutait au dégel un **failback correctif
+  massif** (7 migrations CRM dans le run cité), remplissant à nouveau
+  les nœuds de règle (b03 reparti à ~100 %). Le rééquilibrage reste
+  désormais **contraint par les règles même pendant leur sommeil** :
+  le modèle d'affinité complet du run est mémorisé **avant** la boucle
+  pas à pas (`affinity_model_snapshot`), puis réellement ré-injecté
+  dans **chaque** état re-mesuré (`affinity_model_inject`) avant
+  re-plan : une étape ne peut plus placer une VM sur un nœud dont une
+  règle provoquerait son re-déplacement CRM après réactivation des
+  règles (les replis strict=0 déjà différés restent gérés par la 2e
+  passe de rapatriement, inchangée). Maquette : 87 tests verts,
+  dont reproduction fonctionnelle du bug (re-plan sans modèle peuple
+  le nœud hors règle) et de sa correction (plus aucune cible hors
+  règle une fois le modèle ré-injecté).
+- **Mode `--analyse` (v29)** : TROISIÈME mode, exclusif de `--dry-run`
+  et `--execute` : se connecte au cluster (API + SSH) et RECENSE les
+  problèmes en **lecture pure** — sans Updater, donc sans aucune
+  action : aucune ressource HA détachée, aucun flag Ceph, aucune
+  migration, le fichier d'état d'un run interrompu n'est pas
+  consommé. Sources : statut du cluster (quorum, nœuds en ligne y
+  compris hors périmètre `--node`), tâches PVE échouées de la
+  fenêtre (`exitstatus != OK`, tâches OK et hors fenêtre exclues),
+  ressources HA hors « started », santé Ceph (checks nommés) si le
+  cluster en porte, unités systemd en échec et journal système
+  (priorité `err..alert`, warnings en opt-in `--analyse-warnings`)
+  de chaque nœud. Les lignes de journal sont **normalisées**
+  (retrait timestamp/hôte/pid, remplacement des nombres/hex/IP par
+  des placeholders) pour regrouper les occurrences d'un même
+  problème, **étiquetées par des signatures connues** (verrous
+  guest, storages absents, E/S disque, OOM, Ceph dégradé,
+  corosync/quorum, HA/CRM/fencing, SMART, NVMe, ZFS, pmxcfs,
+  migrations échouées, le reste en « autre »), triées par fréquence
+  avec échantillons bruts, et un **BILAN chiffré** ferme l'analyse
+  (total d'occurrences + compteurs). Options : `--analyse-since H`
+  (défaut 72), `--analyse-warnings`, `--node` (un seul nœud), et le
+  fichier de log habituel (`--log-file`). Journal illisible sur un
+  nœud → WARNING, le reste du recensement continue. Pensé pour
+  passer avant un run de mise à jour ou après un incident :
+  répétable sans risque. Maquette : 115 tests verts, dont rejeu
+  fonctionnel complet du mode (preuve qu'aucune commande mutante
+  ne part, agrégation, étiquetage, exclusions de la fenêtre).
+- **`--analyse` : explication des incidents reboot / fencing (v30)** :
+  après le vécu 01/12/2026 (fencing de p-proxc03 ~9h31 sur le cluster
+  CAR), le mode recense aussi les **reboots de la fenêtre** (`uptime
+  -s` par nœud) et **explique chacun** : la fin du boot
+  **PRÉCÉDENT** (`journalctl -b -1`, dernières lignes) est classée
+  arrêt VOLONTAIRE (séquence systemd de shutdown présente) vs ARRÊT
+  **BRUTAL** (journal qui s'arrête net : crash, coupure ou fencing
+  watchdog) ; les **causes candidates** y sont nommées (kernel panic,
+  soft lockup, OOM, watchdog/softdog, pmxcfs/corosync perdus, E/S
+  stockage, perte réseau) avec extraits (les plus proches de
+  l'arrêt d'abord) ; les **dernières lignes avant l'arrêt**
+  (heartbeat final) sont reproduites ; et les **témoins** (lignes
+  fencing/watchdog des unités `pve-ha-lrm`/`pve-ha-crm`/`corosync`
+  des autres nœuds) racontent le déroulé vu du cluster. Quand un
+  fencing est décrété côté CRM et que la victime s'est arrêtée
+  brutalement, le bilan en donne le **mécanisme** (le LRM cesse
+  d'alimenter son watchdog → le CRM déclare le nœud mort → le
+  watchdog reset le nœud) et pointe les causes candidates comme
+  cause racine probable. Bonus : un WARNING explicite est émis quand
+  le cap de lignes du journal est atteint (le début de la fenêtre
+  est tronqué, vécu p-proxc02 : pile 30 000 lignes sans le dire).
+- **`--analyse` : conclusion des fencing par daemon-reexec (v31)** :
+  le post-mortem complet du fencing de p-proxc03 (01/12/2026 :
+  kernel du boot mort vierge, `soft_margin=60 sec`, run Ansible/apt
+  à 09:15) a confirmé le scénario : un upgrade de paquets
+  (typiquement `systemd`) déclenche un **daemon-reexec** (bannière
+  `running in system mode` au milieu du boot précédent) ;
+  `watchdog-mux` ne peut pas reprendre un watchdog encore armé
+  (`watchdog active - unable to restart watchdog-mux`) et sort en
+  échec ; le LRM ne peut plus l'alimenter (`watchdog update failed
+  - Broken pipe`) ; le softdog (60 s) expire et **reset le nœud**.
+  La v31 ajoute ces signatures en tête des causes candidates et,
+  quand le scénario est reconnu dans la fin du boot précédent, le
+  bilan énonce la **conclusion** : cause racine (daemon-reexec
+  postinst apt/Ansible), mécanisme (watchdog-mux mort → softdog
+  expire → reset) et correctif (pas d'upgrade/reexec de systemd
+  sur un nœud HA sans reboot planifié ni contrôle de
+  `watchdog-mux`/`pve-ha-lrm` après coup) — sans investigation
+  manuelle.
+- **needrestart en mode LISTE + portes santé watchdog (v32)** : le
+  post-mortem complet du fencing de p-proxc03 (01/12/2026) a établi
+  que le reexec de systemd a été **demandé par une session** (journal :
+  `Reexecution requested from client ('systemctl')`, très
+  probablement un needrestart rattrapant les services dépassés par
+  l'upgrade glibc du 27/11 jamais encaissée par un reboot) et que
+  `watchdog-mux` est l'**unique unité dont l'échec tue le nœud**.
+  Trois correctifs : `apt_upgrade` passe en `NEEDRESTART_MODE=l`
+  (needrestart ne peut plus que LISTER les services dépassés, même
+  si `NEEDRESTART_SUSPEND=1` venait à ne plus être honoré — l'ancien
+  mode `a` automatique aurait pu relancer tous les services,
+  watchdog-mux compris, en pleine maintenance HA) ; **portes santé**
+  `watchdog_ha_active` (lecture pure `systemctl is-active
+  watchdog-mux pve-ha-lrm`) AVANT le travail d'un nœud (PHASE 2) et
+  APRÈS son retour de reboot : un nœud au watchdog mort peut être
+  fencing par son softdog à tout instant (60 s), le run l'interrompt
+  avec une erreur explicite ; et le mode `--analyse` reconnaît le
+  reexec demandé par une session (cause candidate prioritaire +
+  conclusion « redémarrage de masse des services » avec l'origine
+  distinguée : session/needrestart vs postinst apt). Le script
+  compagnon `proxmox_ceph_rolling_update.py` reçoit le même
+  traitement en v6 (`NEEDRESTART_MODE=l` + porte santé avant les
+  redémarrages de daemons, mineur comme majeur).
+- **reboots en attente dans le bilan d'analyse (v33)** : le dry-run
+  n'affiche un « reboot en attente » que pour un nœud SANS paquet en
+  attente ; dès qu'il reste des paquets, le reboot apparaît comme
+  une conséquence du run et l'état **préexistant** devient invisible
+  (vécu cluster CAR : glibc du 27/11 montée sans reboot sur
+  p-proxc01/02, c03 l'a encaissée par accident via le fencing du
+  01/12). Le mode `--analyse` ajoute une section « Reboots en
+  attente », par nœud et en lecture pure : flag
+  `/var/run/reboot-required` (avec les paquets responsables listés
+  dans `reboot-required.pkgs`) et noyau courant vs dernier installé,
+  avec l'avertissement daemon-reexec/needrestart. Repère les nœuds
+  qui tournent sur des binaires/bibliothèques dépassés **avant**
+  l'incident, pas après.
+- **reboot inconditionnel après upgrade (v34)** : par mesure de
+  sécurité et de stabilité, tout nœud dont les paquets ont été mis à
+  jour est **rebooté** en fin de Phase 2, même si la mise à jour ne
+  touche pas le noyau (glibc, systemd...). L'ancien critère
+  (`/var/run/reboot-required` OU écart de noyau) ne garantissait
+  rien pour une MAJ sans noyau : le flag dépend d'un hook apt qui
+  peut ne pas exister, et une glibc montée sans reboot laisse tous
+  les services sur d'anciennes bibliothèques jusqu'au moindre
+  daemon-reexec/needrestart (le scénario exact du fencing
+  p-proxc03 du 01/12). Le reboot suit les règles de bonnes
+  pratiques inchangées : porte santé watchdog avant le travail du
+  nœud, re-contrôle Ceph, flags de maintenance posés avant le
+  reboot, attente du retour en ligne, flags retirés au retour,
+  porte santé watchdog après le reboot, puis checks post-reboot
+  (quorum, unités échouées). Le dry-run annonce le même reboot
+  (plus aucune divergence dry/execute sur ce point).
+- **montée PVE annoncée avec versions avant → après (v35)** : quand
+  un paquet `pve-*`/`proxmox-*` est en attente, l'Étape 1 affiche
+  chaque paquet avec sa version courante et sa version cible AVANT
+  l'upgrade (« montée PVE — pve-manager : 9.3.1-pve1 → 9.3.2-pve1 »),
+  parsé de la simulation apt (aucune action) : on sait de quoi on
+  part et vers quoi on arrive AVANT d'évacuer le nœud. Un paquet
+  nouveau s'affiche « (nouveau paquet) → version ». La preuve
+  d'arrivée reste affichée en fin de traitement (version APRÈS).
+- **correctif snapshot ha_affinity_hard (v36)** : le snapshot du
+  modèle d'affinité (ré-injecté dans chaque re-mesure du
+  rééquilibrage pas à pas, quand les règles sont en sommeil)
+  copiait `ha_affinity_hard` par `set(dict)` : il ne gardait que
+  les vmids dans un set, au lieu du dict `{vmid: {nœuds}}`. Après
+  injection, le `clone()` de fin de rééquilibrage plantait
+  (`'set' object has no attribute 'items'`, vécu run réel CAR
+  01/12 : FATAL juste après le dégel, invisible tant qu'aucune
+  règle DURE n'existait). Le snapshot copie maintenant le dict
+  complet, la maquette vérifie le type de chaque champ et rejoue
+  le clone après injection.
+- **résilience apt update (v37)** : un échec d'apt update (dépôts
+  probablement momentanément indisponibles : réseau/IPv6, proxy,
+  WAN) n'est plus un FATAL global. Le nœud bénéficie d'**une
+  relance** (30 s par défaut, variable `PVE_APT_RETRY_DELAY_S`),
+  puis est **sauté pour ce run** : aucune évacuation, aucun
+  upgrade, aucun reboot, aucun changement d'état — le run passe
+  au nœud suivant. Le bilan de l'Étape 1 récapitule les nœuds
+  sautés pour qu'aucun ne soit oublié. Garde-fou : si **tous**
+  les nœuds échouent sur apt update, arrêt net (problème réseau
+  global du cluster, rien n'a été traité). Rationale : upgrader un
+  nœud sur des listes non rafraîchies est risqué, mais jeter toute
+  une fenêtre de maintenance sur un échec transitoire aussi
+  (vécu : IPv6 injoignable pendant quelques secondes, run entier
+  arrêté alors qu'aucune action n'avait commencé).
 - **VMs arrêtées : laissées sur place** (aucune migration) — une VM éteinte
   ne court aucun risque pendant l'upgrade et le reboot ; sa ressource HA
   reste détachée puis réactivée dans son état d'origine (`stopped`), sans

@@ -188,11 +188,165 @@ PVE_REBALANCE_BATCH=1 conserve l'ancien mode groupé (plan modèle
 exécuté en bloc) ; dry-run INCHANGÉ (rien ne migre réellement en
 simulation, il n'y a rien à re-mesurer).
 
+Ré-injection RÉELLE du modèle d'affinité dans les re-mesures (v28) :
+vécu 23/11/2026 (run 17:44-17:46) : la v27 « ré-injectait » le
+modèle d'affinité dans chaque état re-mesuré, MAIS APRÈS
+« self.state = fresh » : la source était la cible, un NO-OP. Les
+re-plans pas à pas tournaient donc SANS contrainte d'affinité
+(règles node-affinity en sommeil, invisibles au fetch), peuplaient
+les nœuds hors règle (a01, a02, b01, c01, c02...), et le CRM
+exécutait au dégel un failback correctif MASSIF (7 migrations CRM
+dans le run cité), remplissant à nouveau les nœuds de règle
+(b03 reparti à ~100 %). Le rééquilibrage reste désormais CONTRAINT
+par les règles même pendant leur sommeil : le modèle d'affinité
+complet du run est mémorisé AVANT la boucle pas à pas
+(affinity_model_snapshot) puis ré-injecté dans CHAQUE état
+re-mesuré (affinity_model_inject) avant re-plan — une étape ne
+peut plus placer une VM sur un nœud dont une règle provoquerait le
+re-déplacement CRM après réactivation (les replis strict=0 déjà
+différés restent gérés par la 2e passe de rapatriement, inchangée).
+
+Mode --analyse (v29) : TROISIÈME mode, exclusif de --dry-run et
+--execute (demande de Nicolas 01/12) : se connecte au cluster
+(API + SSH, connexions persistantes) et RECENSE les problèmes en
+LECTURE PURE — sans Updater, donc sans aucune action : aucune
+ressource HA détachée, aucun flag Ceph, aucune migration, aucun
+fichier d'état consommé. Sources : statut du cluster (quorum, nœuds
+en ligne), tâches PVE échouées de la fenêtre (exitstatus != OK),
+ressources HA hors « started », santé Ceph si le cluster en porte,
+unités systemd en échec et journal système (priorité err..alert,
+warnings en opt-in) de CHAQUE nœud. Les lignes de journal sont
+NORMALISÉES (placeholders nombres/hex/IP) pour regrouper les
+occurrences d'un même problème, étiquetées par des SIGNATURES
+connues (verrous guest, storages absents, E/S disque, OOM, Ceph
+dégradé, corosync/quorum, HA/CRM/fencing, SMART, NVMe, ZFS,
+pmxcfs, migrations échouées), triées par fréquence avec
+échantillons bruts, puis un BILAN chiffré ferme l'analyse.
+Options : --analyse-since H (défaut 72), --analyse-warnings
+(inclut le niveau WARNING, bruyant), --node (un seul nœud).
+Pensé pour passer avant un run de mise à jour ou après un
+incident : 100 % répétable sans risque.
+
+Explication des incidents reboot / fencing (v30) : après le
+vécu 01/12/2026 (fencing de p-proxc03 ~9h31, cluster CAR), le
+mode --analyse recense aussi les REBOOT de la fenêtre (uptime -s
+par nœud) et EXPLIQUE chacun : la fin du boot PRÉCÉDENT
+(journalctl -b -1, dernières lignes) est classée arrêt VOLONTAIRE
+(séquence systemd de shutdown présente) vs ARRÊT BRUTAL (journal
+qui s'arrête net : crash, coupure ou fencing watchdog) ; les
+causes candidates y sont NOMMÉES (kernel panic, soft lockup, OOM,
+watchdog/softdog, pmxcfs/corosync perdus, E/S stockage, perte
+réseau), les dernières lignes avant l'arrêt (heartbeat final)
+sont reproduites ; et les TÉMOINS (CRM/corosync des autres
+nœuds, lignes fencing/watchdog) racontent le déroulé vu du
+cluster. Quand un fencing est décrété côté CRM et que la victime
+s'est arrêtée brutalement à la même heure, le bilan en donne le
+MÉCANISME (LRM qui cesse d'alimenter son watchdog → CRM déclare
+le nœud mort → reset) et pointe les causes candidates comme
+cause racine probable.
+
+Conclusion des fencing par daemon-reexec (v31) : le post-mortem
+complet du fencing de p-proxc03 (01/12/2026) a montré le scénario
+exact : un run Ansible/apt provoque un RÉEXÉCUTION de systemd
+(daemon-reexec, bannière « running in system mode » au milieu du
+boot), watchdog-mux ne peut PAS reprendre un watchdog encore armé
+(« watchdog active - unable to restart watchdog-mux ») et sort en
+échec ; plus personne n'alimente le softdog (60 s), qui RESET le
+nœud. La v31 reconnaît ces deux signatures dans la fin du boot
+précédent et énonce la CONCLUSION (cause racine, mécanisme,
+correctif) sans investigation manuelle.
+
+Correctif needrestart + portes santé watchdog (v32) : le
+post-mortem du fencing de p-proxc03 (01/12/2026) ayant établi que
+(1) le reexec de systemd a été DEMANDÉ par une session (journal :
+« Reexecution requested from client »), très probablement un
+needrestart relançant les services dépassés par l'upgrade glibc du
+27/11 jamais encaissée par un reboot, et (2) que watchdog-mux est
+l'UNIQUE unité dont l'échec tue le nœud : apt_upgrade passe en
+NEEDRESTART_MODE=l (needrestart ne peut plus que LISTER, même si
+NEEDRESTART_SUSPEND venait à ne plus être honoré) ; deux PORTES
+SANTÉ vérifient watchdog-mux et pve-ha-lrm ACTIFS, avant de
+travailler un nœud et après son reboot ; et le mode --analyse
+reconnaît le reexec demandé par une session (cause candidate +
+conclusion : « redémarrage de masse des services » avec origine
+session vs postinst).
+
+Reboots en attente dans le bilan d'analyse (v33) : le dry-run
+n'affiche un « reboot en attente » que pour un nœud SANS paquets en
+attente ; dès qu'il reste des paquets, le reboot apparaît comme une
+CONSÉQUENCE du run et l'état PRÉEXISTANT devient invisible (vécu
+cluster CAR : glibc du 27/11 montée SANS reboot sur p-proxc01/02,
+c03 l'a encaissée par accident via le fencing du 01/12). La v33
+ajoute au mode --analyse, par nœud et en LECTURE PURE, une section
+« Reboots en attente » : présence du flag /var/run/reboot-required
+(avec les paquets responsables listés dans reboot-required.pkgs) et
+noyau courant vs dernier installé, avec l'avertissement
+daemon-reexec/needrestart : repérer les futurs p-proxc03 AVANT
+l'incident.
+
+Reboot INCONDITIONNEL après upgrade (v34) : l'ancien critère de
+reboot de la Phase 2 (reboot_required : flag /var/run/reboot-required
+OU écart de noyau) ne garantissait RIEN pour une mise à jour SANS
+noyau (glibc, systemd...) : le flag n'est posé que par un hook apt
+qui peut ne pas exister, et le post-mortem du fencing p-proxc03
+(01/12) a montré le prix d'une glibc montée sans reboot (services
+dépassés, daemon-reexec = fencing potentiel). Par mesure de
+SÉCURITÉ et de STABILITÉ, tout nœud dont les paquets ont été mis à
+jour est donc REBOOTÉ à la fin de la Phase 2, en suivant les règles
+de bonnes pratiques inchangées : porte santé watchdog-mux/pve-ha-lrm
+AVANT le travail du nœud, re-contrôle Ceph, flags de maintenance
+posés AVANT le reboot, évacuation HA déjà faite, attente du retour
+en ligne, flags retirés AU retour, porte santé watchdog APRÈS le
+reboot, puis checks post-reboot (quorum, unités échouées, version).
+Le dry-run reflète le même choix (reboot annoncé pour tout nœud
+traité), plus aucune divergence dry/execute.
+
+Montée PVE annoncée avec versions AVANT → APRÈS (v35) : l'Étape 1
+affichait la version PVE de départ et la version d'arrivée n'était
+lisible qu'EN 2f, APRÈS le traitement du nœud. Quand un paquet
+pve-*/proxmox-* est en attente, la simulation apt fournit les
+paires (paquet, version courante, version cible) et l'Étape 1 les
+affiche AVANT l'upgrade (« montée PVE — pve-manager : 9.3.1-pve1 →
+9.3.2-pve1 ») : on sait de quoi on part et vers quoi on arrive
+AVANT d'évacuer le nœud ; un paquet nouveau s'affiche « (nouveau
+paquet) → version ». La preuve d'arrivée reste en 2f (version APRÈS
+traitement).
+
+Correctif snapshot ha_affinity_hard (v36) : le snapshot v28 du
+modèle d'affinité copiait ha_affinity_hard par « set(dict) » — il
+ne gardait que les CLÉS (vmids) dans un SET, au lieu du dict
+{vmid: {nœuds}}. Après ré-injection dans un état re-mesuré, tout
+code lisant ce champ comme un dict plantait (« 'set' object has no
+attribute 'items' » au clone() de fin de rééquilibrage, vécu run
+réel CAR 01/12 13:08 : FATAL juste après le dégel, sur un cluster
+qui avait pourtant une règle DURE — VM 102 strict=1 — le champ
+vide sur les autres clusters et dans la maquette rendait le bug
+invisible). Le snapshot copie maintenant le dict complet
+({vmid: set(nœuds)}), et la maquette vérifie le TYPE de chaque
+champ + le rejeu du clone() après injection.
+
+Résilience apt update (v37) : un échec d'apt update (dépôts
+probablement momentanément indisponibles : réseau/IPv6, proxy,
+WAN) n'est PLUS un FATAL global : le nœud bénéficie d'UNE relance
+(PVE_APT_RETRY_DELAY_S, 30 s par défaut), puis est SAUTÉ pour ce
+run — aucune évacuation, aucun upgrade, aucun reboot, aucun
+changement d'état — et le run PASSE AU NŒUD SUIVANT. Le bilan de
+l'Étape 1 récapitule les nœuds sautés pour qu'aucun ne soit
+oublié. Garde-fou : si TOUS les nœuds échouent sur apt update,
+arrêt net (problème réseau global du cluster, rien n'a pu être
+traité). Rationale : évaluer/upgrader un nœud sur des listes non
+rafraîchies est risqué (évaluation fausse, téléchargements en
+échec en pleine maintenance), mais jeter TOUTE une fenêtre de
+maintenance sur un échec transitoire d'un nœud l'est tout autant
+(vécu CAR 01/12 13:18 : IPv6 injoignable, run entier arrêté).
+
 Usage :
     python3 proxmox_rolling_update.py --dry-run
     python3 proxmox_rolling_update.py --execute
     python3 proxmox_rolling_update.py --execute --node pve-node3   # un seul nœud
     python3 proxmox_rolling_update.py --execute --skip-minor-updates  # reprise rapide
+    python3 proxmox_rolling_update.py --analyse                          # recensement des problèmes
+    python3 proxmox_rolling_update.py --analyse --analyse-since 168 --analyse-warnings
 """
 
 # ---------------------------------------------------------------------------
@@ -201,7 +355,7 @@ Usage :
 # (des copies périmées ont déjà été prises pour des versions à jour). À
 # incrémenter à CHAQUE publication.
 # ---------------------------------------------------------------------------
-SCRIPT_VERSION = "27"
+SCRIPT_VERSION = "37"
 
 import argparse
 import base64
@@ -421,6 +575,11 @@ EST_UPGRADE_MIN = float(_env("PVE_EST_UPGRADE_MIN", "6"))
 EST_REBOOT_MIN = float(_env("PVE_EST_REBOOT_MIN", "9"))
                                 # reboot + quorum + post-checks + fenêtre
                                 # de stabilité CRM 60s, par nœud maintenu
+APT_RETRY_DELAY_S = float(_env("PVE_APT_RETRY_DELAY_S", "30"))
+                                # v37 : délai avant la SECONDE tentative
+                                # apt update d'un nœud (dépôts
+                                # momentanément injoignables : réseau/IPv6,
+                                # proxy, WAN)
 
 # --- STATISTIQUES DE DURÉES RÉELLES (.proxmox-rolling-update.stats) -----
 # Chaque run --execute MESURE les durées réelles de ses opérations
@@ -1996,6 +2155,54 @@ def plan_off_rule_failback(state: ClusterState, logger: logging.Logger,
     return plans
 
 
+def affinity_model_snapshot(state: ClusterState) -> Dict[str, object]:
+    """v28 : copie INDEPENDANTE du modèle d'affinité HA d'un état.
+
+    Pendant l'Étape 2, les règles node-affinity sont en SOMMEIL côté
+    cluster (disable/delete) : un fetch_state() à ce stade reconstruit
+    un état SANS elles. La boucle de rééquilibrage pas à pas mémorise
+    ce snapshot sur l'état DU RUN (règles connues) AVANT toute
+    re-mesure, puis le ré-injecte dans chaque état re-mesuré avant de
+    re-planifier — sinon les re-plans n'ont AUCUNE contrainte
+    d'affinité et ciblent des nœuds hors règle, que le CRM
+    re-migre alors au dégel (churn).
+    """
+    return {
+        "ha_vmids": set(state.ha_vmids),
+        "ha_affinity": {k: set(v) for k, v in state.ha_affinity.items()},
+        "ha_affinity_hard": {k: set(v)
+                             for k, v in
+                             state.ha_affinity_hard.items()},
+        "ha_together": {k: set(v) for k, v in state.ha_together.items()},
+        "ha_separate": {k: set(v) for k, v in state.ha_separate.items()},
+        "ha_separate_hard": {k: set(v)
+                              for k, v in state.ha_separate_hard.items()},
+        "ha_rules_info": [{**ri, "members": list(ri["members"])}
+                          for ri in state.ha_rules_info],
+    }
+
+
+def affinity_model_inject(state: ClusterState, model: Dict[str, object]) -> None:
+    """v28 : ré-injecte le snapshot du modèle d'affinité dans un état
+    re-mesuré (fetch pendant le sommeil des règles) AVANT re-plan.
+
+    RÈGLE D'OR : le snapshot est TOUJOURS mémorisé AVANT de remplacer
+    self.state par l'état re-mesuré. La v27 « ré-injectait »
+    self.state.* dans fresh APRÈS « self.state = fresh » : la source
+    ÉTAIT la cible, un NO-OP — chaque re-plan tournait donc sans
+    contrainte d'affinité, remplissait les nœuds hors règle, et le
+    CRM exécutait un failback correctif massif au dégel (vécu
+    23/11/2026 17:44-17:46 : 7 migrations CRM correctives juste
+    après une « convergence », b03 reparti à ~100 %)."""
+    state.ha_vmids = model["ha_vmids"]
+    state.ha_affinity = model["ha_affinity"]
+    state.ha_affinity_hard = model["ha_affinity_hard"]
+    state.ha_together = model["ha_together"]
+    state.ha_separate = model["ha_separate"]
+    state.ha_separate_hard = model["ha_separate_hard"]
+    state.ha_rules_info = model["ha_rules_info"]
+
+
 def plan_rebalance(state: ClusterState, logger: logging.Logger,
                    quiet: bool = False,
                    moved_init: Optional[Set[int]] = None) -> List[Dict]:
@@ -2066,7 +2273,7 @@ def plan_rebalance(state: ClusterState, logger: logging.Logger,
         if quiet:
             # v27 re-plan : une ligne compacte, pas l'arborescence
             # complète (déjà affichée par le plan initial).
-            logger.info(f"[rebalance] v27) Prochaine étape (re-plan réel) "
+            logger.info(f"[rebalance] v28) Prochaine étape (re-plan réel) "
                         f": VM {vm.vmid} ({vm.name}) : "
                         f"{src.name} ➔ {tgt.name} "
                         f"(pression {src.name}: {sb:.0%} ➔ {sa:.0%} | "
@@ -2083,7 +2290,7 @@ def plan_rebalance(state: ClusterState, logger: logging.Logger,
         # initial du run ; on ne rabâche pas les 13 nœuds à chaque
         # re-mesure, la ligne « Écart de pression RAM global » ci-dessus
         # (sur l'état RÉELLEMENT mesuré qui nous a été passé) suffit.
-        logger.info("[rebalance] v27) Re-plan calé sur l'état réellement "
+        logger.info("[rebalance] v28) Re-plan calé sur l'état réellement "
                     "MESURÉ après l'étape précédente :")
     else:
         print_occupancy_table(logger, state, "RÉÉQUILIBRAGE — ÉTAT DE DÉPART")
@@ -4892,13 +5099,19 @@ class ProxmoxClient:
                              f"poursuite.")
         self._ssh(node, "apt-get update -q")
 
-    def apt_upgrade_pending(self, node: str) -> Tuple[int, bool, int, int, bool]:
+    def apt_upgrade_pending(self, node: str) -> Tuple[int, bool, int, int, bool,
+                                                      List[Tuple[str, str, str]]]:
         """Évalue (sans rien installer) les mises à jour en attente :
         - simulation apt-get (mode -s, aucune action),
         - retour : (nb de paquets à mettre à jour, noyau concerné ?,
                     octets à télécharger, octets d'espace disque
                     supplémentaire requis (négatif si libéré),
-                    paquet PVE concerné ? (pve-*/proxmox-*)).
+                    paquet PVE concerné ? (pve-*/proxmox-*),
+                    v35 : versions AVANT → APRÈS des paquets
+                    pve-*/proxmox-* : [(paquet, version courante,
+                    version cible)] — version courante vide si le
+                    paquet est NOUVEAU (pas de [ancienne] dans le
+                    rapport de simulation)).
         Le noyau dans la liste => reboot attendu après le full-upgrade.
         Un paquet pve-*/proxmox-* dans la liste => changement de version
         PVE (pve-manager, pve-qemu-kvm, proxmox-kernel…) : significatif
@@ -4910,6 +5123,15 @@ class ProxmoxClient:
         kernel = bool(re.search(r"^Inst (proxmox-kernel|linux-image)",
                                 out, re.M))
         pve_up = bool(re.search(r"^Inst (pve-|proxmox-)", out, re.M))
+        # v35 : paires (paquet, courant, cible) pour les paquets PVE.
+        # Format des lignes Inst de la simulation :
+        #   Inst pve-manager [9.3.1-pve1] (9.3.2-pve1 Debian:stable...)
+        # les crochets [courant] n'apparaissent que si le paquet est
+        # DÉJÀ installé (absents = installation nouvelle).
+        pve_vers = [(pkg, cur, cand) for pkg, cur, cand in
+                    re.findall(r"^Inst ((?:pve|proxmox)-[\w.+-]+) "
+                               r"(?:\[([^\]]*)\] )?\((\S+)",
+                               out, re.M)]
 
         def _to_bytes(val: str, unit: str) -> int:
             mul = {"B": 1, "kB": 10**3, "MB": 10**6, "GB": 10**9}.get(unit, 1)
@@ -4932,7 +5154,7 @@ class ProxmoxClient:
             inst = _to_bytes(m.group(1), m.group(2))
             if "freed" in out[m.start():m.end()]:
                 inst = -inst
-        return n, kernel, dl, inst, pve_up
+        return n, kernel, dl, inst, pve_up, pve_vers
 
     def disk_free(self, node: str) -> Dict[str, Tuple[int, int]]:
         """Diagnostic espace disque : {montage: (octets libres, octets
@@ -4954,13 +5176,34 @@ class ProxmoxClient:
         return res
 
     def apt_upgrade(self, node: str):
+        # v32 : NEEDRESTART_MODE=l (LISTE SEULEMENT). L'ancien MODE=a
+        # (redémarrage AUTOMATIQUE des services dépassés) était rendu
+        # inoffensif par NEEDRESTART_SUSPEND=1, mais si le hook apt
+        # changeait de chemin ou si SUSPEND cessait d'être honoré, il
+        # aurait relancé TOUS les services (watchdog-mux compris) au
+        # milieu d'une maintenance HA : exactement le fencing vécu
+        # p-proxc03 01/12 (vague needrestart, watchdog-mux non
+        # redémarrable, softdog 60 s, reset). Mode « l » = belt and
+        # braces : même non suspendu, needrestart ne peut que LISTER.
         self.log.info(f"{node}: apt full-upgrade (streaming)…")
         self._ssh(node, "DEBIAN_FRONTEND=noninteractive "
-                       "NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 "
+                       "NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 "
                        "apt-get full-upgrade -y -q "
                        "-o DPkg::Lock::Timeout=600 "
                        "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confnew",
                   stream=True)
+
+    def watchdog_ha_active(self, node: str) -> bool:
+        """v32 : watchdog-mux ET pve-ha-lrm ACTIFS sur le nœud ? Les
+        DEUX seules unités dont l'échec tue le nœud : si watchdog-mux
+        meurt sans reprendre un watchdog armé, plus rien n'alimente le
+        softdog, qui RESET le nœud à son expiration (60 s), sans
+        décision du CRM (vécu p-proxc03 01/12). Lecture pure : dry-run
+        et --analyse peuvent l'appeler sans effet de bord."""
+        out = self._ssh(node, "systemctl is-active watchdog-mux "
+                              "pve-ha-lrm 2>/dev/null || true")
+        states = [l.strip() for l in out.splitlines() if l.strip()]
+        return states == ["active", "active"]
 
     def reboot_required(self, node: str) -> bool:
         """Vrai si /var/run/reboot-required existe OU si le noyau courant
@@ -4976,6 +5219,46 @@ class ProxmoxClient:
                            "ls /boot/vmlinuz-* | sed 's|/boot/vmlinuz-||' | sort -V | tail -1").strip()
         self.log.info(f"{node}: noyau courant={cur}, dernier installé={latest}")
         return cur != latest
+
+    def reboot_pending_detail(self, node: str) -> Dict:
+        """v33 : détail de l'état « reboot en attente » du nœud
+        (LECTURE PURE, utilisée par --analyse là où reboot_required
+        ne retourne que le booléen) : présence du flag
+        /var/run/reboot-required + paquets responsables listés dans
+        reboot-required.pkgs, noyau courant vs dernier installé.
+        needed = flag OU écart de noyau. Vécu p-proxc03 01/12 :
+        glibc montée le 27/11 SANS reboot, needrestart relance les
+        services dépassés → daemon-reexec → fencing : voir l'état
+        AVANT l'incident. dry-run et --analyse peuvent l'appeler
+        sans effet de bord."""
+        detail = {"flag": False, "pkgs": [], "cur": "", "latest": "",
+                  "needed": False}
+        try:
+            self._ssh(node, "test -e /var/run/reboot-required")
+            detail["flag"] = True
+            try:
+                out = self._ssh(node,
+                                "cat /var/run/reboot-required.pkgs "
+                                "2>/dev/null || true")
+                detail["pkgs"] = sorted({l.strip()
+                                         for l in out.splitlines()
+                                         if l.strip()})
+            except Exception:
+                pass
+        except RuntimeError:
+            pass
+        try:
+            detail["cur"] = self._ssh(node, "uname -r").strip()
+            detail["latest"] = self._ssh(
+                node,
+                "ls /boot/vmlinuz-* | sed 's|/boot/vmlinuz-||' "
+                "| sort -V | tail -1").strip()
+        except Exception:
+            pass
+        detail["needed"] = (detail["flag"]
+                            or (detail["cur"] != ""
+                                and detail["cur"] != detail["latest"]))
+        return detail
 
     def reboot_node(self, node: str):
         # Basculer l'hôte API AVANT le reboot si c'est le nœud concerné
@@ -5432,6 +5715,9 @@ class Updater:
         # en attente) — ni évacuation ni upgrade ni reboot pour eux.
         self.skip_minor: bool = False
         self.minor_skipped: List[str] = []
+        # v37 : nœuds SAUTÉS parce que apt update a échoué deux fois
+        # (dépôts probablement momentanément indisponibles)
+        self.apt_skipped: List[str] = []
         # Garde-fou onboot v20 : guests stopped+onboot=1 ancrés à leur
         # nœud par des disques LOCAUX — laissés sur place avec onboot
         # temporairement suspendu (restauré au finally du nœud et
@@ -6963,6 +7249,46 @@ class Updater:
                 f"/etc/hosts : conforme sur les {len(contents)} "
                 "nœud(s) audités ✔")
 
+    def _apt_update_resilient(self, node: str) -> bool:
+        """v37 : apt update avec UNE relance (dépôts probablement
+        momentanément indisponibles : réseau/IPv6, proxy, WAN).
+        Retourne False après DEUX échecs — l'appelant SAUTE alors le
+        nœud (aucune évacuation, aucun upgrade, aucun reboot, aucun
+        changement d'état) et passe au suivant : un échec apt update
+        n'est PAS une raison d'arrêter TOUT le run, mais un nœud ne
+        doit JAMAIS être upgradé sur des listes non rafraîchies
+        (évaluation fausse, téléchargements en échec en pleine
+        maintenance). Détail du vécu CAR 01/12 13:18 : « Cannot
+        initiate the connection ... (101: Network is unreachable) »
+        en IPv6, et le « no longer has a Release file » n'est que la
+        CONSÉQUENCE de l'échec de téléchargement, pas un changement
+        de dépôt."""
+        for attempt in (1, 2):
+            try:
+                self.client.apt_update(node)
+                if attempt == 2:
+                    self.log.info(f"{node}: apt update ✔ à la 2e "
+                                  f"tentative")
+                return True
+            except RuntimeError as e:
+                if attempt == 1:
+                    self.log.warning(
+                        f"{node}: apt update a échoué — dépôts "
+                        f"probablement momentanément indisponibles "
+                        f"(réseau/IPv6, proxy, WAN ?) : nouvelle "
+                        f"tentative dans {APT_RETRY_DELAY_S:.0f}s… "
+                        f"Détail : {e}")
+                    time.sleep(APT_RETRY_DELAY_S)
+                else:
+                    self.log.warning(
+                        f"{node}: apt update a échoué (2 tentatives) — "
+                        f"dépôts probablement momentanément "
+                        f"indisponibles : le nœud est SAUTÉ pour CE "
+                        f"run (aucune évacuation, aucun upgrade, aucun "
+                        f"reboot, aucun changement d'état) — à "
+                        f"reprendre au prochain run. Détail : {e}")
+        return False
+
     def update_node(self, node: str, progress: str = ""):
         state = self.state
         ip = self.client.node_addr.get(node, "?")
@@ -6981,8 +7307,13 @@ class Updater:
         # uniquement en exécution réelle (identique dans les deux cas,
         # mais seul --execute doit alimenter les moyennes).
         _t_eval = time.time()
-        self.client.apt_update(node)
-        n_up, kernel_up, dl_b, inst_b, pve_up = \
+        # v37 : apt update RÉSILIENT (une relance puis saut du nœud
+        # sur dépôts injoignables) — un échec n'est plus un FATAL
+        # run-global : le nœud n'est simplement pas traité ce run.
+        if not self._apt_update_resilient(node):
+            self.apt_skipped.append(node)
+            return
+        n_up, kernel_up, dl_b, inst_b, pve_up, pve_vers = \
             self.client.apt_upgrade_pending(node)
         if not self.dry:
             self.stats_new["apt_update_s"].append(
@@ -7003,6 +7334,16 @@ class Updater:
         # directement dans le log de l'Étape 1 (lecture pure, dry-run
         # inclus ; la version APRÈS traitement est affichée en 2f).
         self.log.info(f"{node}: version PVE={self.client.pve_version(node)}")
+        # v35 : MONTÉE PVE annoncée AVANT l'upgrade — de quoi on part
+        # (version ci-dessus, et version par paquet ci-dessous) et vers
+        # quoi on arrive (version cible de la simulation apt) ; la
+        # version APRÈS traitement reste affichée en 2f comme preuve.
+        if pve_up:
+            for pkg, cur, cand in pve_vers:
+                self.log.info(
+                    f"{node}: montée PVE — {pkg} : "
+                    + (f"{cur} → {cand}" if cur
+                       else f"(nouveau paquet) → {cand}"))
 
         reboot_only = False
         if n_up == 0:
@@ -7048,8 +7389,10 @@ class Updater:
             self.minor_skipped.append(node)
             return
         self.log.info(f"{node}: {n_up} paquet(s) à mettre à jour"
-                      + (" — noyau inclus, reboot attendu après upgrade"
+                      + (" — noyau inclus"
                          if kernel_up else "")
+                      + (f" — reboot attendu après upgrade (v34 : "
+                         f"inconditionnel)")
                       + (" — dont paquet(s) PVE (version pve-*/proxmox-*)"
                          if pve_up else ""))
         if self.dry:
@@ -7264,32 +7607,41 @@ class Updater:
             # ===== PHASE 2 : UPGRADE SYSTÈME (sans lien avec les plans) =====
             banner(self.log, f"PHASE 2 — UPGRADE SYSTÈME DE {node}",
                    ColorFormatter.CYAN)
+            self.log.info(f"[SIMULATION] v32) {node} : porte santé "
+                          f"watchdog-mux/pve-ha-lrm (avant apt et après "
+                          f"le retour du reboot)")
             self.log.info(f"[SIMULATION] 2d) {node} : "
                           + ("reboot en attente (pas d'upgrade nécessaire)"
                              if reboot_only else
                              "apt-get full-upgrade -y "
                              "(montée de version mineure des paquets)"))
-            if kernel_up or reboot_only:
-                self.log.info(f"[SIMULATION] 2d) {node} : vérif noyau — "
-                              f"reboot REQUIS (noyau dans la liste apt)")
-                self.log.info(f"[SIMULATION] 2e) {node} : POST /nodes/{node}/status "
-                              f"(command=reboot) puis attente du retour en ligne…")
-            else:
-                self.log.info(f"[SIMULATION] 2d) {node} : vérif noyau — "
-                              f"pas de reboot requis (noyau absent de la liste apt)")
-            if kernel_up or reboot_only:
-                self.log.info(f"[SIMULATION] 2e) {node} : nœud de retour en ligne, "
-                              f"quorum cluster OK (hypothèse simulation)")
-                self.log.info(f"[SIMULATION] 2f) {node} : vérifications post-reboot — "
-                              f"pvecm status (quorum), systemctl --failed, "
-                              f"pveversion, syslog sans erreur : OK")
+            # v34 : reboot INCONDITIONNEL — tout nœud traité est
+            # rebooté (choix de sécurité/stabilité : des paquets mis à
+            # jour peuvent exiger un reboot sans toucher le noyau,
+            # glibc/systemd en tête). Plus de branchement sur le seul
+            # noyau : le dry-run reflète l'execute.
+            self.log.info(f"[SIMULATION] v34) {node} : reboot "
+                          f"INCONDITIONNEL — paquets mis à jour => "
+                          f"reboot (mesure de sécurité/stabilité, "
+                          f"même sans noyau : glibc, systemd...)")
+            self.log.info(f"[SIMULATION] 2d) {node} : vérif noyau — "
+                          + ("noyau dans la liste apt, reboot déjà attendu"
+                             if kernel_up else
+                             "noyau absent de la liste apt, reboot quand "
+                             "même (v34)"))
+            self.log.info(f"[SIMULATION] 2e) {node} : POST /nodes/{node}/status "
+                          f"(command=reboot) puis attente du retour en ligne…")
+            self.log.info(f"[SIMULATION] 2e) {node} : nœud de retour en ligne, "
+                          f"quorum cluster OK (hypothèse simulation)")
+            self.log.info(f"[SIMULATION] 2f) {node} : vérifications post-reboot — "
+                          f"pvecm status (quorum), systemctl --failed, "
+                          f"pveversion, syslog sans erreur : OK")
             self.log.info(f"[SIMULATION] Détection fencing sur les autres nœuds : "
                           f"aucune action détectée (hypothèse simulation)")
             # bilan : upgrade + reboot de CE nœud (inclut la fenêtre de
             # stabilité CRM 60s de la réactivation 2g)
             add = ((0.0 if reboot_only else EST_UPGRADE_MIN * 60)
-                   + (EST_REBOOT_MIN * 60
-                      if kernel_up or reboot_only else 0.0))
+                   + EST_REBOOT_MIN * 60)
             self.est_clock += add
             self.est_node_time += add
             self.est_maint_nodes += 1
@@ -7459,6 +7811,20 @@ class Updater:
             banner(self.log, f"PHASE 2 — "
                    + ("REBOOT EN ATTENTE" if reboot_only else "UPGRADE SYSTÈME")
                    + f" DE {node}", ColorFormatter.CYAN)
+            # v32 : PORTE SANTÉ WATCHDOG AVANT de travailler le nœud :
+            # un nœud dont watchdog-mux ou pve-ha-lrm est mort peut être
+            # fencing par le softdog À TOUT INSTANT (60 s) : aucun sens
+            # de lancer apt ni un reboot dessus avant de l'avoir su.
+            if self.client.watchdog_ha_active(node):
+                self.log.info(f"{node}: porte santé — watchdog-mux et "
+                              f"pve-ha-lrm actifs ✔")
+            else:
+                raise RuntimeError(
+                    f"{node}: watchdog-mux ou pve-ha-lrm INACTIF — le "
+                    f"nœud risque un fencing softdog à tout instant "
+                    f"(60 s) : contrôlez ces unités AVANT de relancer "
+                    f"le run sur ce nœud (vécu p-proxc03 01/12 : vague "
+                    f"needrestart, watchdog-mux non redémarrable).")
             # per-nœud : le marqueur de début de reboot est remis à
             # zéro (un résidu du nœud précédent ne doit pas créer un
             # échantillon 'reboot_s' fantôme sur un nœud sans reboot).
@@ -7473,7 +7839,28 @@ class Updater:
                 if not self.dry:
                     self.stats_new["apt_upgrade_s"].append(
                         round(time.time() - _t_up, 1))
-            if self.client.reboot_required(node):
+            # v34 : REBOOT INCONDITIONNEL — par mesure de SÉCURITÉ et
+            # de STABILITÉ, tout nœud qui a reçu des paquets (ou dont
+            # le reboot était déjà en attente) est rebooté ici, MÊME si
+            # la mise à jour ne touche pas le noyau : glibc, systemd
+            # et consorts laissent sinon les services sur d'anciennes
+            # bibliothèques, et le moindre daemon-reexec/needrestart
+            # peut fencer le nœud (post-mortem p-proxc03 01/12).
+            # L'ancien critère reboot_required (flag
+            # /var/run/reboot-required OU écart de noyau) ne garantissait
+            # rien pour les MAJ sans noyau : le flag dépend d'un hook
+            # apt qui peut ne pas exister. Le reboot suit les règles
+            # de bonnes pratiques : porte santé watchdog AVANT (faite
+            # plus haut), re-contrôle Ceph, flags de maintenance posés
+            # AVANT le reboot, attente du retour, flags retirés AU
+            # retour, porte santé watchdog APRÈS, checks post-reboot.
+            if n_up > 0 or reboot_only:
+                self.log.info(
+                    f"{node}: reboot INCONDITIONNEL (v34) : paquets mis "
+                    f"à jour => reboot par sécurité/stabilité, même "
+                    f"sans noyau dans la liste (glibc, systemd... "
+                    f"n'attendent pas un nouveau vmlinuz pour exiger "
+                    f"un reboot).")
                 # le nœud va tomber : re-contrôle Ceph (l'upgrade a pu
                 # durer longtemps, un recovery a pu démarrer entre-temps)
                 self.client.check_ceph_ready(node, "reboot")
@@ -7509,18 +7896,29 @@ class Updater:
                         self.ceph_flags.pop(f, None)
                     self._state_write()
             else:
-                if reboot_only:
-                    raise RuntimeError(
-                        f"{node}: incohérence — reboot requis détecté en "
-                        f"évaluation mais plus en phase 2. État du nœud "
-                        f"incohérent, abandon.")
-                self.log.info(f"{node}: pas de reboot requis.")
+                # inatteignable en pratique : l'Étape 1 ne laisse
+                # arriver ici qu'un nœud en maintenance (paquets OU
+                # reboot en attente). Filet de sécurité.
+                raise RuntimeError(
+                    f"{node}: incohérence — nœud arrivé en Phase 2 "
+                    f"sans paquet à mettre à jour ni reboot en "
+                    f"attente. État du nœud incohérent, abandon.")
 
             # fencing pendant la maintenance de ce nœud ? (toujours phase 2)
             others = [n for n in state.nodes if n != node]
             self._watch_fencing_or_die(others, f"maintenance {node}")
 
             # 2f) vérifications post-reboot
+            # v32 : PORTE SANTÉ WATCHDOG APRÈS le retour du nœud :
+            # c'est AU BOOT que watchdog-mux peut échouer à reprendre
+            # un watchdog armé (le fencing vécu du 01/12 s'est joué
+            # ainsi) : sans cette porte, le run poursuivrait sur un
+            # nœud déjà condamné par son propre softdog.
+            if not self.client.watchdog_ha_active(node):
+                raise RuntimeError(
+                    f"{node}: watchdog-mux ou pve-ha-lrm INACTIF après "
+                    f"le retour du nœud : le softdog peut le fencing "
+                    f"dans la minute — CONTRÔLEZ AVANT DE POURSUIVRE.")
             if not self.client.post_boot_checks(node):
                 raise RuntimeError(f"Les vérifications post-reboot de {node} ont échoué.")
             # v23 : version PVE APRÈS traitement du nœud — preuve
@@ -8054,14 +8452,14 @@ class Updater:
                         # point, gain >= 1 point par étape).
                         if str(_env("PVE_REBALANCE_BATCH", "0")) == "1":
                             self.log.info(
-                                "[rebalance] v27) Mode groupé conservé "
+                                "[rebalance] v28) Mode groupé conservé "
                                 "(PVE_REBALANCE_BATCH=1) : plan modèle "
                                 "exécuté en bloc.")
                             self._apply_migrations(plans, self.state,
                                                    ha_live=True)
                         else:
                             self.log.info(
-                                "[rebalance] v27) Exécution PAS À PAS : "
+                                "[rebalance] v28) Exécution PAS À PAS : "
                                 "seule la PREMIÈRE étape du plan modèle "
                                 "ci-dessus part maintenant ; après CHAQUE "
                                 "migration le cluster est RE-MESURÉ (RAM "
@@ -8073,6 +8471,23 @@ class Updater:
                                 "PVE_REBALANCE_LIVE_MAX", "8")))
                             moved_all: Set[int] = set()
                             step_done = 0
+                            # v28 CRITIQUE : le modèle d'affinité est
+                            # mémorisé MAINTENANT, sur l'état DU RUN
+                            # (règles connues), AVANT toute re-mesure : un
+                            # fetch pendant le sommeil des règles reconstruit
+                            # un état SANS elles, et la v27 « ré-injectait »
+                            # self.state.* dans fresh APRÈS
+                            # « self.state = fresh » — un NO-OP : les
+                            # re-plans n'avaient plus AUCUNE contrainte
+                            # d'affinité, remplissaient les nœuds hors
+                            # règle, et le CRM re-migrait ces VMs au dégel
+                            # (vécu 23/11 17:44-17:46 : 7 failbacks CRM
+                            # correctifs, b03 reparti à ~100 %). Le
+                            # rééquilibrage reste CONTRAINT par les règles
+                            # même pendant leur sommeil : aucune étape ne
+                            # doit placer une VM sur un nœud dont une règle
+                            # provoquerait le re-déplacement au dégel.
+                            aff_model = affinity_model_snapshot(self.state)
                             while plans and step_done < steps_max:
                                 p0 = plans[0]
                                 self._apply_migrations([p0], self.state,
@@ -8086,7 +8501,7 @@ class Updater:
                                     fresh = self.client.fetch_state()
                                 except Exception as e:
                                     self.log.warning(
-                                        f"[rebalance] v27) Re-mesure "
+                                        f"[rebalance] v28) Re-mesure "
                                         f"impossible ({e}) : arrêt du "
                                         f"raffinement ici — l'état du "
                                         f"cluster reste cohérent, "
@@ -8094,32 +8509,24 @@ class Updater:
                                         f"terminer.")
                                     break
                                 self.state = fresh
-                                # v27 CRITIQUE : les règles node-affinity
-                                # sont encore en SOMMEIL côté cluster à ce
-                                # stade (disable/delete : elles ne sont
-                                # réactivées qu'après TOUTES les migrations,
-                                # en fin de run) — un fetch fait MAINTENANT
-                                # ne les voit pas et reconstruit un état
-                                # SANS contraintes d'affinité : les
-                                # re-plans pourraient cibler un nœud
-                                # INTERDIT par une règle, et le CRM
-                                # re-migrerait la VM au dégel (churn).
-                                # On ré-injecte donc le modèle d'affinité
-                                # COMPLET du run dans l'état re-mesuré
-                                # avant de re-planifier.
-                                fresh.ha_vmids = self.state.ha_vmids
-                                fresh.ha_affinity = self.state.ha_affinity
-                                fresh.ha_affinity_hard = \
-                                    self.state.ha_affinity_hard
-                                fresh.ha_together = self.state.ha_together
-                                fresh.ha_separate = self.state.ha_separate
-                                fresh.ha_separate_hard = \
-                                    self.state.ha_separate_hard
-                                fresh.ha_rules_info = \
-                                    self.state.ha_rules_info
+                                # v28 : ré-injection RÉELLE du modèle
+                                # d'affinité mémorisé AVANT la boucle (le
+                                # fetch ne voit pas les règles en sommeil :
+                                # disable=1 filtré, comme au rappatriement
+                                # de l'Étape 1). Sans elle, chaque re-plan
+                                # travaillerait sans contrainte et le CRM
+                                # ferait un failback correctif massif au
+                                # dégel — exactement le churn que le
+                                # rééquilibrage doit éviter.
+                                affinity_model_inject(fresh, aff_model)
+                                # v27 CRITIQUE (commentaire conservé) : les
+                                # règles node-affinity sont encore en
+                                # SOMMEIL côté cluster à ce stade — c'est
+                                # le SNAPSHOT ci-dessus qui porte les
+                                # contraintes, PAS le fetch.
                                 gap_real = pressure_gap(fresh)
                                 self.log.info(
-                                    f"[rebalance] v27) Étape {step_done} "
+                                    f"[rebalance] v28) Étape {step_done} "
                                     f"effectuée — re-mesure RÉELLE : "
                                     + ("écart de pression illisible "
                                        "(< 2 nœuds)"
@@ -8136,14 +8543,14 @@ class Updater:
                                     sim.theoretical_gap
                                 if not plans:
                                     self.log.info(
-                                        "[rebalance] v27) CONVERGENCE : "
+                                        "[rebalance] v28) CONVERGENCE : "
                                         "la mesure réelle ne justifie "
                                         "plus AUCUNE étape de plus "
                                         "(seuil/optimum atteint, gain < 1 "
                                         "point, ou aucune cible valide) ✔")
                             if plans and step_done >= steps_max:
                                 self.log.warning(
-                                    f"[rebalance] v27) Cap d'étapes "
+                                    f"[rebalance] v28) Cap d'étapes "
                                     f"atteint ({step_done} exécutée(s), "
                                     f"PVE_REBALANCE_LIVE_MAX="
                                     f"{steps_max}) — l'écart réel peut "
@@ -8736,6 +9143,25 @@ class Updater:
                     f"{', '.join(self.minor_skipped)}. Les MAJ de ces nœuds "
                     f"restent en attente : relancez un run SANS l'option "
                     f"pour les appliquer.")
+            # v37 : récap nœuds SAUTÉS pour dépôts injoignables —
+            # AUCUN nœud ne doit être oublié silencieusement ; et si
+            # TOUS les nœuds ont échoué sur apt update, c'est un
+            # problème réseau GLOBAL du cluster : arrêt net (aucun
+            # nœud traité, inutile de continuer vers le
+            # rapatriement/rééquilibrage).
+            if self.apt_skipped:
+                self.log.warning(
+                    f"RÉCAP : {len(self.apt_skipped)} nœud(s) SAUTÉ(S) — "
+                    f"dépôts probablement momentanément indisponibles : "
+                    f"{', '.join(self.apt_skipped)}. AUCUNE action n'a "
+                    f"été faite sur eux : vérifiez le réseau/les dépôts "
+                    f"puis relancez un run pour les traiter.")
+                if len(self.apt_skipped) >= len(nodes):
+                    raise RuntimeError(
+                        "TOUS les nœuds ont échoué sur apt update : "
+                        "dépôts injoignables sur tout le cluster "
+                        "(problème réseau global ?) — arrêt du run, "
+                        "aucun nœud n'a été traité.")
             # FIN de l'Étape 1 (v24) : le MODÈLE INTERNE des règles
             # node-affinity est restauré ICI (le planning du rapatriement
             # (--node) et du rééquilibrage reste contraint par les règles),
@@ -8856,6 +9282,768 @@ def load_env_file(path: str, logger: logging.Logger):
     logger.info(f"Fichier d'environnement chargé : {path} ({loaded} entrées)")
 
 
+# ===========================================================================
+# MODE --analyse : recensement des problèmes du cluster (v29)
+#
+# Lecture PURE : ce mode ne détache AUCUNE ressource HA, ne pose AUCUN
+# flag Ceph, ne migre RIEN, ne touche ni au fichier d'état ni aux
+# règles node-affinity — il se connecte (API + SSH, connexions
+# persistantes déjà en place), collecte et agrège, puis RAPPORTE.
+#
+# Sources :
+#   - API : statut du cluster (quorum, nœuds), tâches récentes
+#     échouées (exitstatus != OK dans la fenêtre), ressources HA
+#     dans un état != started, santé Ceph si hyperconvergé ;
+#   - SSH par nœud : journal système (priorité err..alert par défaut,
+#     warnings en opt-in --analyse-warnings) sur la fenêtre
+#     --analyse-since (défaut 72 h), unités systemd échouées.
+#
+# Agrégation : chaque ligne de journal est NORMALISÉE (retrait
+# timestamp/hôte/processus, remplacement des nombres/hex/IP par des
+# placeholders) pour GROUPER les occurrences d'un même problème ; les
+# groupes sont étiquetés par des SIGNATURES connues du projet
+# (verrous guest, storages absents, E/S disque, OOM, Ceph dégradé,
+# corosync, HA/CRM, ...) et triés par fréquence, avec au plus
+# ANALYSE_MAX_SAMPLES exemples bruts par groupe.
+# ===========================================================================
+ANALYSE_MAX_SAMPLES = 3
+ANALYSE_MAX_LINES = 30000        # cap de sécurité par nœud (journal)
+ANALYSE_MAX_OTHER = 15           # groupes « autre » affichés au bilan
+ANALYSE_PREVBOOT_LINES = 300    # fin du boot précédent (journal -b -1)
+ANALYSE_WITNESS_LINES = 100     # lignes fencing/watchdog des témoins
+ANALYSE_LAST_HEARTBEATS = 15    # dernières lignes avant l'arrêt brutal
+
+# Signatures connues : (étiquette, regex) — la PREMIÈRE qui matche
+# (ordre = priorité de classement) gagne.
+ANALYSE_SIGNATURES: List[Tuple[str, str]] = [
+    ("verrou guest (tâche en cours sur la VM)",
+     r"is locked \((migrate|backup|snapshot)\)|"
+     r"VM \d+ is locked|VM is locked|Guest.*locked"),
+    ("storage absent sur la cible (disques locaux)",
+     r"is not available on node"),
+    ("erreur d'E/S disque", r"I/O error|blk_update_request|"
+     r"Buffer I/O error|critical medium error|read error at"),
+    ("mémoire épuisée (OOM)", r"Out of memory|oom-kill|"
+     r"Killed process.*oom_score|invoked oom-killer"),
+    ("Ceph dégradé", r"HEALTH_(WARN|ERR)|osd\.\d+ (is|marked) down|"
+     r"peering failure|recovery failed"),
+    ("segfault", r"segfault at"),
+    ("timeout réseau/SSH", r"Connection timed out|Connection refused|"
+     r"No route to host|broken pipe"),
+    ("service en échec", r"Failed to start|Failed with result|"
+     r"entered failed state|Scheduled restart job"),
+    ("corosync/quorum", r"corosync|totem.*(membership|token)|"
+     r"quorum.*(lost|lost)|link.*protocol version"),
+    ("HA/CRM/fencing", r"pve-ha|crm-master|crm-commands|Fencing|"
+     r"fence_"),
+    ("SMART/disque usé", r"smart.*(fail|error)|Current_Pending_Sector|"
+     r"Offline_Uncorrectable"),
+    ("NVMe", r"nvme.*(timeout|reset|error)"),
+    ("ZFS", r"zfs.*(error|fault|corrupt|I/O)"),
+    ("pmxcfs verrou/timeout", r"pmxcfs.*(lock|timeout|conflict)"),
+    ("migration échouée", r"migration.*(abort|failed|error)|"
+     r"migrate.*(abort|failed)"),
+]
+
+# v30 — causes candidates d'un arrêt BRUTAL de nœud (lues dans le
+# journal du boot PRÉCÉDENT : ce qui bloquait le LRM/le noyau juste
+# avant le reset watchdog). (étiquette, regex).
+# v32 — trois signatures en TÊTE (priorité sur le watchdog
+# générique), vécu p-proxc03 01/12 : le reexec DEMANDÉ PAR UNE
+# SESSION (journal : « Reexecution requested from client ... ('
+# systemctl') » — c'est la preuve d'une intervention manuelle ou
+# d'un needrestart, par opposition à un postinst apt silencieux),
+# le daemon-reexec de systemd (bannière « running in system mode »
+# en PLEIN boot) et le refus de watchdog-mux de reprendre un
+# watchdog armé.
+ANALYSE_INCIDENT_CAUSES: List[Tuple[str, str]] = [
+    ("reexec systemd demandé par une session (intervention "
+     "manuelle ou needrestart)",
+     r"Reexecution requested from client"),
+    ("redémarrage de systemd (daemon-reexec, souvent "
+     "postinst d'un upgrade apt/Ansible)",
+     r"systemd\[\d+\]: systemd \S+.*running in system mode"),
+    ("watchdog-mux non redémarrable (watchdog encore armé)",
+     r"unable to restart watchdog-mux"),
+    ("kernel panic / Oops", r"Kernel panic|general protection fault|"
+     r"\bOops:|BUG: unable to handle"),
+    ("soft lockup (CPU bloquée)", r"BUG: soft lockup|"
+     r"watchdog: BUG: soft lockup|hung_task"),
+    ("mémoire épuisée (OOM)", r"Out of memory|oom-kill|"
+     r"invoked oom-killer|Killed process.*oom_score"),
+    ("watchdog/softdog (fencing HA)", r"softdog|watchdog.*(expire|"
+     r"stop|reset|timeout|failed)"),
+    ("pmxcfs/corosync perdus (cluster figé)", r"CS_ERR|"
+     r"corosync.*(fail|token|error)|pmxcfs.*(lock|timeout|conflict)"),
+    ("erreur d'E/S stockage", r"I/O error|blk_update_request|"
+     r"critical medium error|read error at"),
+    ("perte réseau (lien/arp)", r"NIC Link is Down|link.*(down|fail)|"
+     r"arp.*failed"),
+]
+
+# v30 — un arrêt PROPRE laisse ces traces dans les dernières lignes
+ANALYSE_CLEAN_SHUTDOWN = re.compile(
+    r"Stopping\.+|Reached target.*(Shutdown|Reboot|Power-Off)|"
+    r"Starting\w* (Shutdown|Reboot|Power-Off)|"
+    r"The system will (power off|reboot)|"
+    r"systemd-shutdown")
+
+
+def classify_boot_end(lines: List[str]) -> Tuple[bool, int]:
+    """(arrêt_propre, n_lignes) : un arrêt VOLONTAIRE laisse une
+    séquence systemd de shutdown dans les dernières lignes du
+    journal du boot ; un crash ou un fencing (reset watchdog)
+    n'y laisse RIEN — le journal s'arrête net."""
+    if not lines:
+        return (True, 0)             # pas de boot précédent lisible
+    tail = lines[-40:]
+    clean = any(ANALYSE_CLEAN_SHUTDOWN.search(l) for l in tail)
+    return (clean, len(lines))
+
+
+def incident_causes(lines: List[str]) -> List[Tuple[str, List[str]]]:
+    """Causes candidates nommées d'un arrêt brutal : chaque pattern
+    de ANALYSE_INCIDENT_CAUSES trouvé dans les lignes, avec jusqu'à
+    ANALYSE_MAX_SAMPLES extraits, les plus PROCHES de l'arrêt d'abord
+    (ce sont elles qui racontent la fin)."""
+    out: List[Tuple[str, List[str]]] = []
+    for label, pat in ANALYSE_INCIDENT_CAUSES:
+        hits = [l.strip() for l in lines
+                if re.search(pat, l, re.I)]
+        if hits:
+            out.append((label, hits[-ANALYSE_MAX_SAMPLES:]))
+    return out
+
+
+# v31 — signatures du scénario fencing par daemon-reexec (vécu
+# p-proxc03 01/12/2026, post-mortem complet) : la CONCLUSION du
+# bilan s'appuie dessus, pas seulement les causes candidates.
+# v32 — _RE_REEXEC_CLIENT : la preuve que le reexec a été DEMANDÉ
+# par une session (systemctl, journal « Reexecution requested from
+# client ») : intervention manuelle ou needrestart, par opposition
+# à un postinst apt silencieux.
+_RE_REEXEC_CLIENT = re.compile(r"Reexecution requested from client")
+_RE_SYSTEMD_REEXEC = re.compile(
+    r"systemd\[\d+\]: systemd \S+.*running in system mode")
+_RE_WMUX_UNABLE = re.compile(r"unable to restart watchdog-mux")
+_RE_LRM_WATCHDOG_LOST = re.compile(
+    r"watchdog update failed|watchdog.*Broken pipe", re.I)
+
+
+def incident_verdict(lines: List[str]) -> Optional[str]:
+    """Conclusion d'un arrêt brutal quand le scénario est RECONNU
+    dans la fin du boot précédent (vécu p-proxc03 01/12) ; None
+    sinon (le bilan reste sur les causes candidates)."""
+    by_client = any(_RE_REEXEC_CLIENT.search(l) for l in lines)
+    reexec = any(_RE_SYSTEMD_REEXEC.search(l) for l in lines)
+    wmux = any(_RE_WMUX_UNABLE.search(l) for l in lines)
+    lrm_lost = any(_RE_LRM_WATCHDOG_LOST.search(l) for l in lines)
+    if (reexec or by_client) and (wmux or lrm_lost):
+        origin = ("demandé par une session (journal : « Reexecution "
+                  "requested from client ») : needrestart ou commande "
+                  "manuelle relancent les services dépassés, "
+                  "typiquement après un upgrade SANS reboot (vécu "
+                  "01/12 : glibc du 27/11 jamais encaissée)"
+                  if by_client else
+                  "typiquement le postinst d'un upgrade apt/Ansible")
+        return (f"redémarrage de masse des services du nœud, "
+                f"{origin} : watchdog-mux n'a pas pu reprendre un "
+                f"watchdog encore armé et est sorti en échec ; plus "
+                f"personne n'alimentait le softdog (60 s par "
+                f"défaut), qui a RESET le nœud. Correctif : pas de "
+                f"needrestart/redémarrage de masse ni de reexec de "
+                f"systemd sur un nœud HA sans reboot planifié ni "
+                f"contrôle de watchdog-mux et pve-ha-lrm après "
+                f"coup ; et REBOOTER après un upgrade qui touche "
+                f"glibc.")
+    if wmux and lrm_lost:
+        return ("watchdog-mux est mort sans pouvoir reprendre le "
+                "watchdog encore armé, le LRM n'alimentait plus le "
+                "softdog : expiration et RESET du nœud. Chercher ce "
+                "qui a interrompu watchdog-mux (upgrade de paquets, "
+                "restart d'unité, daemon-reexec de systemd).")
+    if reexec or by_client:
+        return ("redémarrage de systemd détecté (daemon-reexec"
+                + (", DEMANDÉ par une session : needrestart ou "
+                   "commande manuelle" if by_client
+                   else ", bannière « running in system mode »")
+                + "), typiquement le rattrapage d'un upgrade SANS "
+                "reboot : vérifier l'état de watchdog-mux et de "
+                "pve-ha-lrm juste après (vécu p-proxc03 01/12 : "
+                "watchdog-mux non redémarrable → fencing).")
+    return None
+
+
+_JOURNAL_TS = re.compile(
+    r"^(\d{4}-\d\d-\d\d[T ][\d:.+\-Z]+)\s+\S+\s+(\S+?)(\[\d+\])?:\s?(.*)$")
+
+
+def journal_key(line: str) -> Tuple[str, str]:
+    """(processus, clé normalisée) d'une ligne de journal.
+
+    Format « short-iso » : « 2026-11-27T12:00:00+0100 host proc[pid]:
+    message ». La clé normalisée remplace les nombres, les hex longs
+    et les adresses IP par des placeholders : deux occurrences du
+    MÊME problème (timestamps, pids, vmids différents) tombent dans
+    le MÊME groupe de recensement."""
+    m = _JOURNAL_TS.match(line.strip())
+    proc, msg = "", line.strip()
+    if m:
+        proc, msg = m.group(2), m.group(4)
+    key = msg
+    key = re.sub(r"\b\d{1,3}(\.\d{1,3}){3}\b", "IP", key)
+    key = re.sub(r"\b[0-9a-f]{6,}\b", "HEX", key, flags=re.I)
+    key = re.sub(r"\b\d+\b", "N", key)
+    return (proc or "?", key)
+
+
+def journal_signature(msg: str) -> str:
+    """Étiquette du groupe : première signature connue qui matche,
+    sinon « autre »."""
+    for label, pat in ANALYSE_SIGNATURES:
+        if re.search(pat, msg, re.I):
+            return label
+    return "autre"
+
+
+class ClusterAnalyse:
+    """Mode --analyse : recense les problèmes du cluster en lecture
+    pure, sans AUCUNE action (pas d'Updater, pas d'état zéro à
+    restaurer, pas de maintenance) — pensé pour passer AVANT un run
+    de mise à jour ou après un incident."""
+
+    def __init__(self, logger: logging.Logger, client: ProxmoxClient,
+                 since_h: int = 72, warnings: bool = False):
+        self.log = logger
+        self.client = client
+        self.since_h = max(1, int(since_h))
+        self.warnings = warnings
+        self.counts = {"lignes": 0, "groupes": 0, "tasks": 0,
+                       "units": 0, "ha": 0, "ceph": 0, "reboots": 0}
+
+    # ---------- sources ----------
+    def _cluster_status(self) -> Dict[str, str]:
+        """Quorum et nœuds vus par l'API (lecture pure)."""
+        try:
+            entries = self.client.with_api(
+                lambda p: p.get("cluster/status")) or []
+        except Exception as e:
+            self.log.warning(f"Statut du cluster illisible via l'API "
+                             f"({e}).")
+            return {}
+        out: Dict[str, str] = {}
+        for ent in entries:
+            if ent.get("type") == "cluster":
+                out["quorum"] = ("OK (" + str(ent.get("quorate Votes",
+                                       ent.get("quorate"))) + ")"
+                                 if ent.get("quorate")
+                                 else "PERDU ⚠")
+                out["nom"] = str(ent.get("name", "?"))
+            elif ent.get("type") == "node":
+                state = str(ent.get("online", 0)) == "1"
+                out[str(ent.get("name", "?"))] = (
+                    "en ligne" if state else "HORS LIGNE ⚠")
+        return out
+
+    def _failed_tasks(self) -> List[Dict]:
+        """Tâches PVE échouées dans la fenêtre (exitstatus != OK)."""
+        since_ts = time.time() - self.since_h * 3600
+        try:
+            tasks = self.client.with_api(
+                lambda p: p.get("cluster/tasks")) or []
+        except Exception as e:
+            self.log.warning(f"Tâches du cluster illisibles ({e}).")
+            return []
+        out: List[Dict] = []
+        for t in tasks:
+            try:
+                if t.get("exitstatus") in (None, "OK"):
+                    continue
+                if float(t.get("starttime", 0)) < since_ts:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            out.append({"node": str(t.get("node", "?")),
+                        "type": str(t.get("type", "?")),
+                        "id": str(t.get("id", "?")),
+                        "user": str(t.get("user", "?")),
+                        "status": str(t.get("exitstatus"))})
+        return sorted(out, key=lambda x: (x["node"], x["type"],
+                                          x["id"]))
+
+    def _ha_not_started(self) -> List[Tuple[str, str, str]]:
+        """Ressources HA dans un état != started (lecture pure)."""
+        try:
+            res = self.client.ha_resources_detail()
+        except Exception as e:
+            self.log.warning(f"Ressources HA illisibles ({e}).")
+            return []
+        out = []
+        for r in res:
+            state = str(r.get("state", "?"))
+            if state != "started":
+                out.append((str(r.get("sid", "?")), state,
+                            str(r.get("node", "?"))))
+        return sorted(out)
+
+    def _ceph_health(self) -> List[str]:
+        """Dégradations Ceph (si le cluster en porte)."""
+        st = self.client.ceph_status()
+        if not st:
+            return []
+        health = (st.get("health") or {}).get("status", "?")
+        if health == "HEALTH_OK":
+            return []
+        checks = (st.get("health") or {}).get("checks") or {}
+        out = []
+        for code, chk in sorted(checks.items()):
+            msg = ((chk.get("summary") or {}).get("message")
+                   or str(chk.get("detail") or "?"))
+            out.append(f"{code} ({chk.get('severity', '?')}): {msg}")
+        return out
+
+    def _node_journal(self, node: str) -> List[str]:
+        prio = "warning..alert" if self.warnings else "err..alert"
+        cmd = (f"journalctl --no-pager -q -o short-iso "
+               f"-p {prio} --since \"-{self.since_h}h\" "
+               f"| tail -n {ANALYSE_MAX_LINES}")
+        try:
+            out = self.client._ssh(node, cmd)
+        except Exception as e:
+            self.log.warning(f"{node} : journal illisible ({e}) — "
+                             f"nœud couvert partiellement.")
+            return []
+        lines = [l for l in out.splitlines() if l.strip()]
+        if len(lines) >= ANALYSE_MAX_LINES:
+            self.log.warning(
+                f"{node} : journal volumineux — cap {ANALYSE_MAX_LINES} "
+                f"lignes atteint (les plus RÉCENTES gardées) : le DÉBUT "
+                f"de la fenêtre de {self.since_h} h est tronqué pour ce "
+                f"nœud ; réduisez la fenêtre (--analyse-since) ou "
+                f"filtrez le bruit dominant (rsyslog distant) pour "
+                f"voir plus loin dans le passé.")
+        return lines
+
+    def _node_failed_units(self, node: str) -> List[str]:
+        try:
+            out = self.client._ssh(node, "systemctl --failed "
+                                   "--no-legend --plain | head -50")
+        except Exception as e:
+            self.log.warning(f"{node} : unités systemd illisibles "
+                             f"({e}).")
+            return []
+        return [l.strip() for l in out.splitlines()
+                if l.strip() and "0 loaded units" not in l]
+
+    # ---------- v30 : incidents reboot / fencing ----------
+    def _node_boot_time(self, node: str) -> Optional[float]:
+        """Heure de boot du nœud (uptime -s), epoch local. None si
+        illisible — le nœud est alors couvert par les autres axes."""
+        try:
+            out = self.client._ssh(node, "uptime -s 2>/dev/null")
+        except Exception:
+            return None
+        try:
+            return time.mktime(time.strptime(out.strip(),
+                                             "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            return None
+
+    def _prevboot_tail(self, node: str) -> List[str]:
+        """DERNIÈRES lignes du boot PRÉCÉDENT (journalctl -b -1) :
+        la fin du boot qui s'est terminé par le crash/le fencing —
+        c'est LÀ que se trouve la cause (le journal du boot courant
+        ne commence qu'APRÈS le reset)."""
+        try:
+            out = self.client._ssh(
+                node, f"journalctl -b -1 -n {ANALYSE_PREVBOOT_LINES} "
+                      f"--no-pager -q -o short-iso 2>/dev/null")
+        except Exception:
+            return []
+        return [l for l in out.splitlines() if l.strip()]
+
+    def _witness_fencing(self, node: str) -> List[str]:
+        """Lignes fencing/watchdog VUES PAR UN TÉMOIN (unités HA et
+        corosync du nœud, filtrées côté hôte) : le CRM y déclare le
+        fencing, la victime ne peut pas le raconter elle-même."""
+        cmd = (f"journalctl --since \\\"-{self.since_h}h\\\" "
+               f"-u pve-ha-lrm -u pve-ha-crm -u corosync "
+               f"--no-pager -q -o short-iso 2>/dev/null "
+               f"| grep -Ei 'fenc|watchdog|token.*lost' "
+               f"| tail -n {ANALYSE_WITNESS_LINES}")
+        try:
+            out = self.client._ssh(node, cmd)
+        except Exception:
+            return []
+        return [l.strip() for l in out.splitlines() if l.strip()]
+
+    def _scan_incidents(self, nodes: List[str]
+                        ) -> Tuple[Dict[str, Dict],
+                                   Dict[str, List[str]]]:
+        """v30 : recense les REBOOT de la fenêtre (uptime -s) et, pour
+        chacun, le journal de fin du boot précédent (classé propre vs
+        brutal + causes candidates) ; collecte en parallèle les lignes
+        fencing/watchdog des TÉMOINS. Lecture pure."""
+        incidents: Dict[str, Dict] = {}
+        now = time.time()
+        for n in nodes:
+            boot = self._node_boot_time(n)
+            if boot is None:
+                continue
+            if now - boot > self.since_h * 3600:
+                continue          # boot antérieur à la fenêtre : rien
+            prev = self._prevboot_tail(n)
+            clean, n_lines = classify_boot_end(prev)
+            incidents[n] = {
+                "boot": datetime.fromtimestamp(boot),
+                "prev": prev,
+                "clean": clean,
+                "causes": [] if clean else incident_causes(prev),
+                "prev_n": n_lines,
+            }
+        witnesses = {n: self._witness_fencing(n) for n in nodes}
+        return incidents, witnesses
+
+    def _pending_reboots(self, nodes: List[str]) -> Dict[str, Dict]:
+        """v33 : état « reboot en attente » de chaque nœud (lecture
+        pure : flag /var/run/reboot-required + paquets responsables,
+        noyau courant vs dernier installé). Ne retourne QUE les
+        nœuds en attente : c'est un ÉTAT ACTUEL (indépendant de la
+        fenêtre), pas un incident de la fenêtre."""
+        out: Dict[str, Dict] = {}
+        for n in nodes:
+            try:
+                d = self.client.reboot_pending_detail(n)
+            except Exception as e:
+                self.log.warning(f"{n} : état « reboot en attente » "
+                                 f"illisible ({e}).")
+                continue
+            if d.get("needed"):
+                out[n] = d
+        return out
+
+    # ---------- agrégation ----------
+    def _aggregate(self, node: str, lines: List[str]
+                   ) -> Dict[str, Dict]:
+        """{étiquette: {clé: {n, samples[]}}} pour les lignes d'un
+        nœud : les occurrences d'un même problème sont regroupées."""
+        groups: Dict[str, Dict] = {}
+        for line in lines:
+            proc, key = journal_key(line)
+            label = journal_signature(line)
+            bucket = groups.setdefault(label, {})
+            entry = bucket.setdefault(key, {"n": 0, "samples": [],
+                                             "proc": proc})
+            entry["n"] += 1
+            if len(entry["samples"]) < ANALYSE_MAX_SAMPLES:
+                entry["samples"].append(line.strip())
+        return groups
+
+    # ---------- bilan ----------
+    def _report(self, nodes: List[str], status: Dict[str, str],
+                tasks: List[Dict], ha: List[Tuple[str, str, str]],
+                ceph: List[str],
+                units: Dict[str, List[str]],
+                journals: Dict[str, List[str]],
+                incidents: Optional[Dict[str, Dict]] = None,
+                witnesses: Optional[Dict[str, List[str]]] = None,
+                pending: Optional[Dict[str, Dict]] = None
+                ) -> None:
+        incidents = incidents or {}
+        witnesses = witnesses or {}
+        pending = pending or {}
+        total = 0
+        banner(self.log, "BILAN — ANALYSE DU CLUSTER", ColorFormatter.YELLOW)
+        self.log.info(f"Fenêtre d'analyse : {self.since_h} h "
+                      f"(priorités {'err..alert (warnings inclus)' if self.warnings else 'err..alert'})")
+        # 1. santé du cluster
+        self.log.info("")
+        self.log.info("— Santé du cluster —")
+        if status:
+            self.log.info(f"  Quorum : {status.get('quorum', '?')}")
+            # TOUS les nœuds vus par l'API (y compris HORS du
+            # périmètre --node) : un nœud hors ligne est un problème
+            # à recenser même si son journal est inaccessible.
+            for n, st in sorted(status.items()):
+                if n in ("quorum", "nom"):
+                    continue
+                mark = "" if n in nodes else " (hors périmètre)"
+                self.log.info(f"  {n} : {st}{mark}")
+                if st != "en ligne":
+                    total += 1
+        else:
+            self.log.warning("  Statut cluster illisible.")
+            total += 1
+        # 1bis. v30 : incidents reboot / fencing — la section qui
+        # EXPLIQUE les événements (boot dans la fenêtre, fin du boot
+        # précédent, témoins du CRM)
+        self.log.info("")
+        self.log.info("— Incidents reboot / fencing (dans la "
+                      "fenêtre) —")
+        if incidents:
+            for n, inc in sorted(incidents.items(),
+                                  key=lambda kv: kv[1]["boot"]):
+                boot_s = inc["boot"].strftime("%d/%m/%Y %H:%M:%S")
+                if inc["clean"]:
+                    self.log.info(
+                        f"  {n} : reboot à {boot_s} — séquence "
+                        f"d'arrêt systemd PRÉSENTE dans le boot "
+                        f"précédent : arrêt/reboot VOLONTAIRE "
+                        f"(maintenance), pas un fencing.")
+                    continue
+                self.log.warning(
+                    f"  {n} : boot à {boot_s} et le boot PRÉCÉDENT "
+                    f"s'arrête NET (aucune séquence d'arrêt systemd) "
+                    f"— crash, coupure ou FENCING (reset watchdog).")
+                total += 1
+                if inc["causes"]:
+                    self.log.info(
+                        f"    Causes candidates (extraites des "
+                        f"{inc['prev_n']} dernières lignes du boot "
+                        f"précédent, les plus proches de l'arrêt "
+                        f"d'abord) :")
+                    for label, hits in inc["causes"]:
+                        self.log.warning(f"      - {label} :")
+                        for h in hits:
+                            self.log.info(f"          {h[:240]}")
+                else:
+                    self.log.info(
+                        "    Aucune cause candidate nommée dans la "
+                        "fin du boot précédent (fin dans un silence "
+                        "brutal : typique d'un LRM figé sans autre "
+                        "symptôme).")
+                verdict = incident_verdict(inc["prev"])
+                if verdict:
+                    self.log.warning(f"    Conclusion v31 : {verdict}")
+                heart = inc["prev"][-ANALYSE_LAST_HEARTBEATS:]
+                if heart:
+                    self.log.info(
+                        f"    Dernières lignes avant l'arrêt "
+                        f"(heartbeat final, à lire en ordre "
+                        f"chronologique) :")
+                    for h in heart:
+                        self.log.info(f"      {h[:240]}")
+            fenced = [n for n, w in witnesses.items()
+                      if any(re.search(r"fenc", l, re.I) for l in w)]
+            if fenced:
+                self.log.warning(
+                    f"  FENCING décrété côté cluster (témoins CRM) "
+                    f"pour : {', '.join(sorted(fenced))} — le déroulé "
+                    f"est : le LRM du nœud a cessé d'alimenter son "
+                    f"watchdog (softdog), le CRM l'a déclaré mort et "
+                    f"le watchdog a RESET le nœud ; les causes "
+                    f"candidates ci-dessus sont la cause racine "
+                    f"PROBABLE (ce qui a bloqué le LRM), les lignes "
+                    f"témoins ci-dessous montrent le déroulé vu du "
+                    f"cluster.")
+                for n in sorted(fenced):
+                    self.log.warning(f"    Témoins fencing "
+                                     f"({n}) :")
+                    for l in witnesses[n][:ANALYSE_MAX_SAMPLES * 2]:
+                        self.log.info(f"      {l[:240]}")
+        else:
+            self.log.info("  Aucun reboot dans la fenêtre, aucun "
+                          "fencing ✔")
+        if any(w for w in witnesses.values()) and not incidents:
+            for n, w in sorted(witnesses.items()):
+                if w:
+                    self.log.info(f"  Lignes watchdog/fencing vues "
+                                   f"par {n} (contexte) :")
+                    for l in w[:ANALYSE_MAX_SAMPLES]:
+                        self.log.info(f"    {l[:240]}")
+        # 1ter. v33 : reboots en attente — ÉTAT ACTUEL des nœuds
+        # (indépendant de la fenêtre), pas un incident : un nœud HA
+        # qui tourne sur un noyau ou des bibliothèques dépassés
+        # depuis un upgrade SANS reboot (vécu glibc 27/11 sur CAR)
+        # est un FUTUR p-proxc03 : tout daemon-reexec ou relance de
+        # masse (needrestart, postinst apt/Ansible) peut le fencer.
+        # Le dry-run ne le montre PAS quand des paquets restent en
+        # attente (le reboot y apparaît comme conséquence du run).
+        self.log.info("")
+        self.log.info("— Reboots en attente (état actuel des nœuds, "
+                      "indépendant de la fenêtre) —")
+        if pending:
+            for n in sorted(pending):
+                p = pending[n]
+                reasons = []
+                if p.get("flag"):
+                    r = "/var/run/reboot-required PRÉSENT"
+                    if p.get("pkgs"):
+                        r += (f" (paquets : "
+                              f"{', '.join(p['pkgs'][:6])})")
+                    reasons.append(r)
+                if (p.get("cur") and p.get("latest")
+                        and p["cur"] != p["latest"]):
+                    reasons.append(f"noyau courant {p['cur']} ≠ "
+                                   f"dernier installé {p['latest']}")
+                self.log.warning(
+                    f"  {n} : reboot EN ATTENTE — "
+                    + " ; ".join(reasons)
+                    + " — un nœud HA dans cet état tourne sur des "
+                    "binaires/bibliothèques dépassés depuis "
+                    "l'upgrade : tout daemon-reexec ou relance de "
+                    "masse (needrestart, postinst apt/Ansible) "
+                    "risque le scénario fencing du 01/12 "
+                    "(p-proxc03).")
+                total += 1
+            self.counts["reboots"] = len(pending)
+            self.log.info(
+                "  Ces nœuds sont la cible naturelle du prochain "
+                "run (--dry-run/--execute : la porte reboot_required "
+                "les prendra en évacuation + reboot SANS upgrade si "
+                "aucun paquet n'est en attente).")
+        else:
+            self.log.info("  Aucun nœud en attente de reboot ✔")
+        # 2. HA
+        self.log.info("")
+        self.log.info("— Ressources HA hors « started » —")
+        if ha:
+            for sid, state, node in ha:
+                self.log.warning(f"  {sid} : état « {state} » "
+                                 f"(nœud {node})"
+                                 + (" — état potentiellement "
+                                    "volontaire (VM arrêtée)" if state
+                                    == "stopped" else ""))
+                total += 1
+            self.counts["ha"] = len(ha)
+        else:
+            self.log.info("  Aucune ✔")
+        # 3. Ceph
+        self.log.info("")
+        self.log.info("— Santé Ceph —")
+        if not self.client.ceph_status():
+            self.log.info("  Pas de Ceph sur ce cluster (ou illisible) "
+                          "— ignoré.")
+        elif ceph:
+            for c in ceph:
+                self.log.warning(f"  {c}")
+                total += 1
+            self.counts["ceph"] = len(ceph)
+        else:
+            self.log.info("  HEALTH_OK ✔")
+        # 4. unités systemd échouées
+        self.log.info("")
+        self.log.info("— Unités systemd en échec —")
+        any_unit = False
+        for n in nodes:
+            for u in units.get(n) or []:
+                self.log.warning(f"  {n} : {u}")
+                total += 1
+                any_unit = True
+                self.counts["units"] += 1
+        if not any_unit:
+            self.log.info("  Aucune ✔")
+        # 5. tâches PVE échouées
+        self.log.info("")
+        self.log.info("— Tâches PVE échouées (fenêtre) —")
+        if tasks:
+            for t in tasks:
+                self.log.warning(f"  {t['node']} : {t['type']} "
+                                 f"{t['id']} ({t['user']}) : "
+                                 f"{t['status'][:160]}")
+                total += 1
+            self.counts["tasks"] = len(tasks)
+            self.log.info(f"  {len(tasks)} tâche(s) échouée(s) — "
+                          f"liste complète dans « pve-task-summary » "
+                          f"ou le journal des tâches du GUI.")
+        else:
+            self.log.info("  Aucune ✔")
+        # 6. journal par nœud, agrégé
+        self.log.info("")
+        self.log.info("— Journal système, problèmes regroupés par "
+                      "signature —")
+        others: List[Tuple[int, str, str, List[str]]] = []
+        for n in nodes:
+            lines = journals.get(n) or []
+            self.counts["lignes"] += len(lines)
+            if not lines:
+                self.log.info(f"  {n} : aucune entrée err..alert ✔")
+                continue
+            groups = self._aggregate(n, lines)
+            self.counts["groupes"] += sum(len(v) for v in
+                                          groups.values())
+            total_n = sum(e["n"] for v in groups.values()
+                          for e in v.values())
+            self.log.info(f"  {n} : {len(lines)} ligne(s), "
+                          f"{total_n} occurrence(s) en "
+                          f"{sum(len(v) for v in groups.values())} "
+                          f"groupe(s)")
+            # par étiquette, fréquence décroissante ; « autre » en fin
+            for label in sorted(groups,
+                               key=lambda L: (-sum(e["n"] for e in
+                                                  groups[L].values()),
+                                              L != "autre", L)):
+                bucket = groups[label]
+                entries = sorted(bucket.values(),
+                                 key=lambda e: -e["n"])
+                n_occ = sum(e["n"] for e in entries)
+                self.log.warning(f"    [{label}] {n_occ} occurrence(s),"
+                                 f" {len(entries)} variante(s)")
+                for e in entries[:ANALYSE_MAX_OTHER
+                                if label == "autre" else 5]:
+                    for s in e["samples"][:ANALYSE_MAX_SAMPLES]:
+                        self.log.info(f"      {s[:240]}")
+                    total += 0
+                total += n_occ if label != "autre" else n_occ
+                if label == "autre":
+                    others.extend(
+                        (e["n"], n, label, e["samples"])
+                        for e in entries)
+        # résumé
+        self.log.info("")
+        if total == 0:
+            self.log.info(f"RÉSULTAT : {total} problème(s) recensé(s) "
+                          f"— rien à signaler sur la fenêtre ✔")
+        else:
+            self.log.warning(f"RÉSULTAT : {total} occurrence(s) de "
+                             f"problèmes recensées sur la fenêtre — "
+                             f"détails ci-dessus ; analyse indicative, "
+                             f"à confronter au contexte (run de mise à "
+                             f"jour récent, maintenance en cours...).")
+        self.log.info(f"Compteurs : {self.counts['lignes']} ligne(s) "
+                      f"de journal analysée(s), "
+                      f"{self.counts['groupes']} groupe(s), "
+                      f"{self.counts['tasks']} tâche(s) échouée(s), "
+                      f"{self.counts['units']} unité(s) en échec, "
+                      f"{self.counts['ha']} ressource(s) HA hors "
+                      f"started, {self.counts['ceph']} check(s) "
+                      f"Ceph, {self.counts['reboots']} nœud(s) en attente de reboot.")
+
+    # ---------- point d'entrée ----------
+    def run(self, only_node: Optional[str] = None) -> None:
+        nodes = self.client.node_names()
+        if only_node:
+            nodes = [n for n in nodes if n == only_node]
+            if not nodes:
+                raise RuntimeError(f"Nœud « {only_node} » introuvable "
+                                   f"dans le cluster.")
+        self.log.info(f"Mode ANALYSE : lecture pure sur "
+                      f"{len(nodes)} nœud(s) — aucune action, aucun "
+                      f"changement d'état (pas de gel CRM, pas de "
+                      f"flags Ceph, pas de migration).")
+        status = self._cluster_status()
+        tasks = self._failed_tasks()
+        ha = self._ha_not_started()
+        ceph = self._ceph_health()
+        units: Dict[str, List[str]] = {}
+        journals: Dict[str, List[str]] = {}
+        for i, n in enumerate(nodes, 1):
+            banner(self.log, f"ANALYSE {i}/{len(nodes)} — collecte sur "
+                             f"{n}", ColorFormatter.CYAN)
+            units[n] = self._node_failed_units(n)
+            journals[n] = self._node_journal(n)
+        # v30 : incidents reboot / fencing — un boot dans la fenêtre
+        # déclenche la collecte de la fin du boot PRÉCÉDENT (la cause
+        # d'un fencing est AVANT le reset, invisible dans le boot
+        # courant) + les lignes des TÉMOINS (le CRM des autres nœuds).
+        incidents, witnesses = self._scan_incidents(nodes)
+        # v33 : état « reboot en attente » de chaque nœud (lecture
+        # pure, indépendante de la fenêtre)
+        pending = self._pending_reboots(nodes)
+        self._report(nodes, status, tasks, ha, ceph, units, journals,
+                     incidents, witnesses, pending)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Mise à jour glissante Proxmox VE sans fencing (méthode officielle).")
@@ -8864,6 +10052,27 @@ def main():
                       help="Simulation complète, aucune écriture sur les nœuds.")
     mode.add_argument("--execute", action="store_true",
                       help="Exécution réelle.")
+    mode.add_argument(
+        "--analyse", action="store_true",
+        help="Mode ANALYSE (lecture pure, exclusif de --dry-run/"
+             "--execute) : se connecte au cluster et RECENSE les "
+             "problèmes sans RIEN modifier — santé du cluster "
+             "(quorum, HA, Ceph), tâches PVE échouées, unités "
+             "systemd en échec et journal système de chaque nœud "
+             "(err..alert sur la fenêtre, agrégé par signature). "
+             "Aucune ressource HA détachée, aucun flag, aucune "
+             "migration : utilisable à tout moment, avant un run ou "
+             "après un incident.")
+    parser.add_argument(
+        "--analyse-since", type=int, default=72, metavar="HEURES",
+        help="Mode --analyse uniquement : fenêtre d'analyse en "
+             "heures (défaut 72).")
+    parser.add_argument(
+        "--analyse-warnings", action="store_true",
+        help="Mode --analyse uniquement : inclure aussi les entrées "
+             "WARNING du journal (niveau 4) en plus de err..alert — "
+             "beaucoup plus volumineux, les warnings noyau sont "
+             "bruyants.")
     parser.add_argument("--node", help="Ne traiter que ce nœud (optionnel).")
     parser.add_argument(
         "--skip-minor-updates", action="store_true",
@@ -9025,8 +10234,12 @@ def main():
     logger.info(f"Passphrase SSH        : "
                 f"{'définie via PVE_SSH_PASSPHRASE' if SSH_KEY_PASSPHRASE else 'absente (aucune invite si la clé est nue)'}")
     dry = args.dry_run
-    banner(logger, f"PROXMOX ROLLING UPDATE v{SCRIPT_VERSION} — mode {'DRY-RUN (simulation)' if dry else 'EXÉCUTION RÉELLE'}",
-           ColorFormatter.GREEN if dry else "\033[91;1m")
+    banner(logger, f"PROXMOX ROLLING UPDATE v{SCRIPT_VERSION} — mode "
+                   + ("ANALYSE (lecture pure)" if args.analyse else
+                      "DRY-RUN (simulation)" if dry else
+                      "EXÉCUTION RÉELLE"),
+           ColorFormatter.YELLOW if args.analyse
+           else (ColorFormatter.GREEN if dry else "\033[91;1m"))
 
     # Le client Proxmox est instancié dans TOUS les cas : l'inventaire du
     # cluster (lecture seule) est nécessaire aussi bien en dry-run (pour
@@ -9038,8 +10251,17 @@ def main():
     try:
         client = ProxmoxClient(logger)
 
-        updater = Updater(logger, dry, client)
-        updater.run(args.node, skip_minor=args.skip_minor_updates)
+        if args.analyse:
+            # Mode ANALYSE : lecture pure, SANS Updater (aucune
+            # action, aucun état zéro à restaurer, le fichier d'état
+            # d'un run interrompu n'est PAS consommé ici).
+            ClusterAnalyse(logger, client,
+                           since_h=args.analyse_since,
+                           warnings=args.analyse_warnings
+                           ).run(args.node)
+        else:
+            updater = Updater(logger, dry, client)
+            updater.run(args.node, skip_minor=args.skip_minor_updates)
         sys.exit(0)
     except KeyboardInterrupt:
         # Ctrl-C : les blocs finally ont DÉJÀ restauré l'état zéro
